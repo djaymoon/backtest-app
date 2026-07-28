@@ -1,0 +1,51 @@
+# "Paper Terminal" theme — tokens from docs/design-doc.md.
+# Streamlit-native widgets (selects, dataframes, sidebar) are themed here;
+# everything else inherits from dashboard/theme.py.
+
+[server]
+enableStaticServing = true
+
+[theme]
+base = "light"
+primaryColor = "#2F5FD0"            # --accent-live: focus ring / active widget
+backgroundColor = "#F2EFE6"         # --paper
+secondaryBackgroundColor = "#FAF8F1" # --paper-raised (sidebar, inputs)
+textColor = "#123524"               # --ink
+linkColor = "#2F5FD0"
+borderColor = "#D8D3C4"             # --line
+showWidgetBorder = true
+baseRadius = "2px"
+font = "IBM Plex Mono, monospace"
+headingFont = "IBM Plex Mono, monospace"
+codeFont = "IBM Plex Mono, monospace"
+chartCategoricalColors = ["#123524", "#2F5FD0", "#E8842A", "#1E7A46", "#C03B2D", "#4A6355"]
+
+[[theme.fontFaces]]
+family = "IBM Plex Mono"
+url = "app/static/fonts/ibm-plex-mono-400.woff2"
+weight = 400
+
+[[theme.fontFaces]]
+family = "IBM Plex Mono"
+url = "app/static/fonts/ibm-plex-mono-500.woff2"
+weight = 500
+
+[[theme.fontFaces]]
+family = "IBM Plex Mono"
+url = "app/static/fonts/ibm-plex-mono-600.woff2"
+weight = 600
+
+[[theme.fontFaces]]
+family = "IBM Plex Sans"
+url = "app/static/fonts/ibm-plex-sans-400.woff2"
+weight = 400
+
+[[theme.fontFaces]]
+family = "Doto"
+url = "app/static/fonts/doto.woff2"
+weight = "100 900"
+
+[[theme.fontFaces]]
+family = "VT323"
+url = "app/static/fonts/vt323.woff2"
+weight = 400

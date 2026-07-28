@@ -1,0 +1,18 @@
+{
+  "rows": 133593,
+  "sources": [
+    "cftc_cot",
+    "mt5_calendar"
+  ],
+  "rows_by_source": {
+    "mt5_calendar": 132283,
+    "cftc_cot": 1310
+  },
+  "event_start": "2014-01-01 22:10:00+00:00",
+  "event_end": "2026-12-30 19:00:00+00:00",
+  "release_start": "2014-01-01 22:10:00+00:00",
+  "release_end": "2026-12-30 19:00:00+00:00",
+  "broker_timezone": "Etc/UTC",
+  "imported_at": "2026-07-28T22:20:27",
+  "sha256": "7b496e1fed1a71bca6382392a3911cdd6b153e6fcac0ba065d5f1d3f701ddedc"
+}

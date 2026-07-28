@@ -1,0 +1,10 @@
+# Smoke batch: proves the pipeline end-to-end (engine self-test strategy on
+# real training data). Not a trading idea.
+mode: train
+starting_equity: 10000
+runs:
+  - strategy: ma_cross
+    pairs: [XAUUSDm]
+    param_sets:
+      - {fast: 10, slow: 30, sl_distance: 40.0}
+      - {fast: 5,  slow: 20, sl_distance: 40.0}

@@ -1,0 +1,24 @@
+# Per-pair trading costs. The engine REFUSES to run a pair that is missing here —
+# costs are never zero by default.
+#
+# !! PLACEHOLDER NUMBERS — replace with your real Exness account values !!
+#    (check: MT5 symbol specification for commission/swap; observe typical
+#     session spreads on your account type before trusting any backtest)
+#
+# Units: spreads/slippage are in PRICE units (e.g. 0.20 = 20 cents on gold).
+# Sessions are broker-time hour windows; anything not covered uses `default`
+# (rollover spread widening is why default should be the worst number).
+pairs:
+  XAUUSDm:
+    contract_size: 100            # oz per 1.0 lot
+    spread:
+      mode: session               # flat | session
+      sessions:
+        - {name: asia,    start: "01:00", end: "10:00", spread: 0.35}
+        - {name: london,  start: "10:00", end: "16:00", spread: 0.20}
+        - {name: newyork, start: "16:00", end: "23:00", spread: 0.25}
+      default: 0.45               # outside sessions (incl. rollover)
+    commission_per_lot: 0.0       # round-turn, account currency
+    swap_long_per_lot_per_day: -30.0
+    swap_short_per_lot_per_day: 15.0
+    slippage: 0.10                # applied per fill, always adverse

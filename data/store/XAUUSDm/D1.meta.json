@@ -1,0 +1,20 @@
+{
+  "source": "XAUUSDm_Daily_201401140000_202607170000.csv",
+  "pair": "XAUUSDm",
+  "timeframe": "D1",
+  "status": "imported",
+  "rows": 3848,
+  "start": "2014-01-14 00:00:00",
+  "end": "2026-07-17 00:00:00",
+  "sha256": "8bc958589aea6f74df9ad33de24ab8272a00cb3da354da20f1887b2b594eb5e7",
+  "errors": [],
+  "warnings": [
+    "non-weekend gap: 2018-01-31 00:00:00 -> 2018-02-02 00:00:00",
+    "non-weekend gap: 2018-12-24 00:00:00 -> 2018-12-26 00:00:00",
+    "non-weekend gap: 2018-12-31 00:00:00 -> 2019-01-02 00:00:00",
+    "non-weekend gap: 2019-12-24 00:00:00 -> 2019-12-26 00:00:00",
+    "non-weekend gap: 2019-12-31 00:00:00 -> 2020-01-02 00:00:00"
+  ],
+  "imported_at": "2026-07-18T21:07:02.830875",
+  "sunday_policy": "keep"
+}

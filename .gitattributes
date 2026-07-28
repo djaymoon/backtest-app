@@ -1,0 +1,24 @@
+# Normalize line endings for text, and never let Git touch binaries.
+#
+# The binary list matters: a stray line-ending conversion inside a parquet or
+# sqlite file corrupts it silently, and the corruption would only surface much
+# later as an unreadable data store.
+
+* text=auto
+
+# --- data + artifacts (binary) ----------------------------------------------
+*.parquet binary
+*.sqlite  binary
+*.woff2   binary
+*.lnk     binary
+
+# --- source exports ----------------------------------------------------------
+# MT5 exports are text but must keep their bytes stable: the importer records a
+# sha256 of the raw CSV on every run, and a line-ending rewrite would change
+# that hash and break the "which data produced this?" audit trail.
+*.csv -text
+*.tsv -text
+
+# --- Windows launcher --------------------------------------------------------
+# WSH requires CRLF.
+*.vbs text eol=crlf

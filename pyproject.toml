@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "btlab"
+version = "0.1.0"
+description = "Local backtesting lab: data layer, multi-timeframe engine, read-only NiceGUI dashboard"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.0",
+    "pyarrow>=14",
+    "nicegui[native,plotly]>=3.14",
+    "plotly>=5.18",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=1.4"]
+
+[tool.setuptools.packages.find]
+include = ["btlab*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+main_file = "dashboard/app.py"

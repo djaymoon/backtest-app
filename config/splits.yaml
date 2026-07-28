@@ -1,0 +1,22 @@
+# Data split boundaries — THE single source of truth, applied by btlab.data.loader.
+#
+# All dates are broker (Exness server) time. start is inclusive, end is EXCLUSIVE.
+# null start = from the beginning of available data; null end = to the latest.
+#
+# Rules the loader enforces:
+#   - train mode physically truncates: validation/holdout rows never enter memory
+#   - holdout mode refuses to load unless the caller passes an explicit override
+#   - splits must not overlap
+#
+# Edit these dates deliberately. Moving the validation boundary after you have
+# already looked at validation results is peeking.
+splits:
+  train:
+    start: null
+    end: 2023-01-01
+  validation:
+    start: 2023-01-01
+    end: 2025-01-01
+  holdout:
+    start: 2025-01-01
+    end: null

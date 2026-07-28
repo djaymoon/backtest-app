@@ -1,0 +1,14 @@
+name: ma_cross
+params:
+  fast:
+    default: 3
+    min: 2
+    max: 100
+  slow:
+    default: 5
+    min: 3
+    max: 300
+  sl_distance:
+    default: 50.0
+    min: 0.1
+    max: 500.0

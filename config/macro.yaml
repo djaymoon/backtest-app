@@ -1,0 +1,52 @@
+# Macro layer configuration.
+#
+# ############################################################################
+# broker_timezone — THE most load-bearing value in this file.
+# ############################################################################
+# Candles in data/store/ are tz-naive BROKER (Exness server) time. Macro events
+# are stored tz-aware UTC, because that is the only unambiguous way to record a
+# release instant across DST boundaries. The loader bridges the two using this
+# timezone. Get it wrong and every macro event silently lands 1-3 hours off the
+# candle it belongs to — nothing will error, your backtests will just be wrong.
+#
+# Verified for the current data (2026-07): the XAUUSDm D1 store contains a
+# Sunday bar in nearly every week. A Sunday daily bar can only form if the
+# weekly open (Sun 21:00-22:00 UTC) still falls on a Sunday in server time —
+# true at UTC+0, false at EET/EEST. Cross-checked against the calendar itself:
+# 1395/1397 US releases land on their exact expected New York wall-clock time
+# across every DST boundary (python -m btlab.macro.verify).
+#
+# If you ever change broker or your server clock moves off UTC+0, change this
+# to the broker's IANA zone (e.g. Europe/Athens) and re-run the verifier.
+broker_timezone: Etc/UTC
+
+# Which providers the importer runs by default (python -m btlab.macro.importer).
+# Order matters only for dedup ties: later sources win on identical keys.
+sources:
+  - mt5_calendar        # offline: parses data/macro/raw/*.tsv, no network
+  - cftc_cot            # network: fetches CFTC Commitments of Traders
+
+# CFTC contracts to keep. scope -> one EXACT market name, or a list of them.
+#
+# Matching is exact, never fuzzy: a substring match on "GOLD" also catches
+# "MICRO GOLD", and on "CRUDE OIL, LIGHT SWEET" also catches the ICE Europe
+# contract — different instruments that would then overwrite each other.
+#
+# A contract that was renamed mid-history therefore lists BOTH names, which is
+# a truthful description of the series. NYMEX light sweet crude was renamed to
+# WTI-PHYSICAL in early 2022; without the second name, COT for WTI simply stops
+# in February 2022. If the importer warns that a scope matched nothing, run
+# `python -m btlab.macro.verify` and add the current exact name here.
+cot_contracts:
+  XAU:
+    - "GOLD - COMMODITY EXCHANGE INC."
+  WTI:
+    - "CRUDE OIL, LIGHT SWEET - NEW YORK MERCANTILE EXCHANGE"   # ..2022-02
+    - "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE"             # 2022-02..
+
+# First year of COT history to fetch. Matches the candle store's start (2014).
+cot_start_year: 2014
+
+# Impact levels, weakest to strongest. Strategies filter on these names; the
+# importer normalizes every provider's spelling into this vocabulary.
+impact_levels: [low, medium, high, holiday]

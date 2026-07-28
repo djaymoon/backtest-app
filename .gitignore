@@ -1,0 +1,38 @@
+# --- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# --- Tooling caches ----------------------------------------------------------
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# --- Engine OUTPUT -----------------------------------------------------------
+# results/ is written solely by btlab.runner and is fully reproducible from a
+# run config + the data stores. It is also churny binary (sqlite + parquet per
+# run), which makes for noisy diffs. Track configs, not their outputs.
+#
+# If you ever decide the run history is itself research worth keeping, delete
+# these two lines — nothing in the code depends on results/ being ignored.
+results/
+data/quarantine/
+
+# --- What is deliberately NOT ignored ----------------------------------------
+# data/raw/            MT5 CSV exports — irreplaceable, re-exporting is manual
+# data/macro/raw/      MT5 calendar TSV export — same
+# data/store/          derived, but small, and keeps a fresh clone runnable
+# data/macro/events.parquet
+#                      derived, BUT its COT rows came from the CFTC over the
+#                      network and are not rebuildable offline; the CFTC also
+#                      reshapes its archive over time. Worth the 2.4 MB.
+
+# --- OS ----------------------------------------------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store
