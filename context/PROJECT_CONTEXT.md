@@ -275,13 +275,32 @@ real render/exception coverage, not an HTTP-200 check.
 - **Runs:** 2 sample `ma_cross` smoke runs in `results/`.
 - **Splits:** train < 2023-01-01 · validation 2023→2025 · holdout ≥ 2025-01-01
   (holdout requires `--allow-holdout`).
-- **Costs:** XAUUSD's **spread is measured, not guessed** — `mode: measured`
-  charges each fill the spread its own bar recorded, × `scale: 0.56` calibrating
-  Dukascopy's quotes to Exness's (derived from 2,817 overlapping days against
-  Exness's own `<SPREAD>` column). XAUUSDm stays on session bands as a
-  reconciliation reference. **Commission, swap and slippage remain PLACEHOLDERS
-  on every pair** — they are published exact values in the MT5 symbol spec and
-  matter more than the spread did, since swap compounds on every overnight hold.
+- **Costs:** essentially real now.
+  - *Spread* — XAUUSD uses `mode: measured`: each fill charged the spread its own
+    bar recorded, × `scale: 0.56` calibrating Dukascopy's quotes to Exness's
+    (from 2,817 overlapping days against Exness's own `<SPREAD>`). XAUUSDm stays
+    on session bands as a reconciliation reference.
+  - *Swap* — from the Exness XAUUSDm spec: **−$48.25/lot/rollover long, $0.00
+    short** (−482.5 points × 0.001 × 100 oz). Rollovers are weighted by weekday
+    (Wed ×3, Sat/Sun ×0, summing to 7 per week), not counted as calendar days.
+  - **Swap dominates**: on a 28-day-average-hold strategy it is **97% of all
+    costs and 61× the spread**. Worth remembering before optimising cost
+    modelling anywhere else.
+  - *Commission* — deliberately **0**: the target account is **Exness Standard**,
+    which is spread-only, so the dealing cost already sits inside the spread.
+    Asserted in tests so the zero always reads as a decision, per invariant 5.
+    This corroborates the spread work too — $0.200 median *is* Standard pricing
+    (Raw Spread quotes about half and bills the rest as commission), so
+    `scale: 0.56` and `commission: 0` describe the same account rather than being
+    two independent guesses.
+  - The old placeholders understated long swap by 62% and paid a **+$15/night
+    credit to hold shorts that does not exist** — a fabricated financing income
+    no out-of-sample test would have caught, because the bias sat in the
+    accounting rather than the signal.
+
+  **Target account: Exness Standard.** Cost parameters are meant to resemble that
+  account's real trading conditions; revisit spread `scale`, commission and swap
+  together if the account type ever changes, since they are calibrated as a set.
 - **Dashboard pages:** run browser, run detail, comparison, trade inspector, macro.
   The macro page carries a cross-scope **COT positioning** card (one row per
   scope, latest report each), per-scope weekly histories once the filter narrows
@@ -295,13 +314,10 @@ real render/exception coverage, not an HTTP-200 check.
 - 📝 `docs/definitions.md` and `docs/kill_criteria.md` — still format spec only,
   no content. Yours to write; both are gatekeepers.
 - 🔄 `dashboard_streamlit_backup/` still present (pre-NiceGUI version).
-- 💰 **Commission and swap are still fabricated on every pair** — and they are
-  published EXACT values in the MT5 symbol specification, not things needing a
-  model. Now the highest-value unfinished cost item: swap compounds on every
-  overnight hold, and a wrong sign on the short swap flips the economics of a
-  whole strategy direction. Spread is done (see above). Note **data source is not
-  execution venue**: the candles are Dukascopy, the fills would be Exness, and
-  `scale` is exactly the bridge between them.
+- ✅ Costs are settled. Every input is measured or read off the specification
+  except `slippage: 0.10`, a modelling assumption by nature. Note **data source is
+  not execution venue**: the candles are Dukascopy, the fills would be Exness, and
+  `scale` is the bridge.
 - ⚖️ Known accepted limitation: spread is one crossing charged at the **entry**
   bar's spread, so a trade entered calm and stopped out in a news spike pays the
   calm spread. Splitting entry/exit is more honest but rewrites every result.

@@ -1,13 +1,19 @@
-# 2026-08-01 — Spread stops being a guess
+# 2026-08-01 — Costs stop being guesses (spread, then swap)
 
 *(Third session on 2026-08-01, after the Dukascopy import and the COT expansion.)*
 
 ## Headline
 
-Gold's spread is no longer a placeholder. `config/costs.yaml` now charges each
-fill the spread the market **actually recorded on that bar**, scaled by a factor
-measured against Exness's own quotes rather than assumed. The calibration came
-out of data already sitting in the repo. 179 → **205 tests**.
+Gold's costs are no longer placeholders. Spread is now charged **per bar from
+what the market actually recorded**, calibrated against Exness's own quotes. Then
+the real swap arrived from the MT5 symbol spec and turned out to matter far more:
+**swap is 61× the spread cost** on a multi-day strategy, and the placeholder had
+been understating it by 62% *and* paying a fabricated credit to hold shorts.
+179 → **300 tests**.
+
+The order of that discovery is the lesson. A session was spent precision-
+engineering the spread model; the single biggest cost error in the repo was in a
+number that takes thirty seconds to read off a dialog box.
 
 ## What changed
 
@@ -83,23 +89,102 @@ the model with `dataclasses.asdict`, so making the three knobs dataclass fields
 was sufficient for **invariant 6**. Read back off an actual run row rather than
 assumed: `spread_mode: measured`, `scale: 0.56`, `floor: 0.1`, `fallback: 0.35`.
 
+**6. Then the real swap numbers arrived, and dwarfed all of it.**
+
+From the Exness XAUUSDm specification — swap type **in points**, long −482.5,
+short 0, and a rollover schedule of 3 on Wednesday, 1 on other weekdays.
+Contract size confirmed at 100 oz/lot.
+
+```
+-482.5 pts  x  0.001 $/pt  x  100 oz/lot  =  -$48.25 per lot per rollover
+```
+
+| | placeholder | real spec | |
+|---|---|---|---|
+| swap long | −30.00 | **−48.25** | 62% understated |
+| swap short | **+15.00** | **0.00** | a credit that does not exist |
+
+The fake short credit is the worse error. Overcharging is survivable; a
+fabricated financing *income* manufactures edge, and it would have flattered every
+short-biased swing strategy in a way no amount of out-of-sample testing would
+catch, because the bias is in the accounting rather than the signal.
+
+**7. The rollover schedule is now modelled, and it is not a calendar-day count.**
+`broker.py` used `(exit - entry).days`. Real rollovers are weighted: 0 on
+Saturday and Sunday because the market is shut, 3 on Wednesday to cover the
+weekend's T+2 settlement. The weights **sum to 7 across a week** — the same total
+financing as a calendar count.
+
+That equality is exactly why the bug was invisible: aggregate financing was
+right, so nothing looked wrong, while individual trades were badly mischarged.
+A Friday→Monday hold was charged 3 rollovers when the true answer is 1; a
+Tuesday→Wednesday hold was charged 1 when the true answer is 3. Measured on the
+54-trade run: totals differ by only 0.7% (1,524 vs 1,534), but **27 of 54 trades
+are charged differently**, by up to 2 rollovers each.
+
+`rollovers_between()` is closed-form O(1) — whole weeks multiplied, only the
+sub-week remainder walked — and is tested against a naive day-by-day reference
+across every start weekday and eleven holding periods, the same idiom the
+`MacroFeed` optimisation used. The schedule **must sum to 7** or config load
+raises; a schedule that does not is a typo that would silently rescale every
+overnight cost.
+
+Default is `(1,) * 7`, i.e. exactly the old calendar behaviour, so any pair
+declaring no schedule is unchanged — which is what keeps
+`tests/test_selftest_ma_cross.py`'s hand-calculated `swap == -30 × 6` valid.
+
+**8. What the corrected costs actually did.** Same 54 trades, same signals:
+
+| | placeholder | real spec |
+|---|---|---|
+| swap | −$45,720 | **−$74,016** |
+| net P&L | −$26,306 | **−$54,601** |
+| profit factor | 0.772 | **0.572** |
+
+Full cost breakdown on the corrected run:
+
+| line item | cost | |
+|---|---|---|
+| swap | $74,016 | **97% of all costs** |
+| spread | $1,209 | |
+| slippage | $1,080 | |
+| commission | $0 | |
+
+**Swap is 61× the spread.** For anything holding overnight, swap *is* the cost
+model and everything else is rounding. (Caveat: `ma_cross` is the engine
+self-test, not a trading idea, and its fixed 1.0 lot on $10k is ~40× leverage, so
+the absolute figures are an artifact of the harness. The ratios are not.)
+
 ## Tests
 
-179 → **205 passing.** New `tests/test_costs.py` (17) — no cost-specific test file
+179 → **300 passing.** New `tests/test_costs.py` — no cost-specific test file
 existed before; cost behaviour was only covered incidentally through
-`test_broker.py`. Plus measured-mode fills through the broker, and
-`test_resample.py`'s spread assertion rewritten (it asserted `max`).
+`test_broker.py`. Covers measured-spread conversion/scale/floor/fallback, the
+rollover schedule against a naive reference, the sum-to-7 config guard, and the
+swap points→cash conversion. Plus measured fills and schedule-aware swap through
+the broker, and `test_resample.py`'s spread assertion rewritten (it asserted `max`).
 
-`tests/test_selftest_ma_cross.py` passes unchanged, which is what proves the fill
-path itself was not altered and that `measured` did not leak into flat/session.
+`tests/test_selftest_ma_cross.py` passes unchanged, which is what proves neither
+the fill path nor the swap default was altered.
 
 ## Open after this session
 
-- **`commission_per_lot` and the two swap rates are still fabricated on every
-  pair.** These are published EXACT values in the MT5 symbol specification — not
-  estimates that need modelling. They now matter more than the spread did:
-  swap compounds on every position held overnight, and a wrong sign on the short
-  swap flips the economics of an entire strategy direction.
+- **`commission_per_lot` resolved: deliberately 0.** The target account is Exness
+  **Standard**, which is spread-only — the dealing cost is already inside the
+  spread and charging again would double-count it. Asserted in tests rather than
+  left as a bare zero, because invariant 5 exists precisely so a zero cost is
+  never mistaken for an unfilled field.
+
+  This also cross-checks the spread work: `scale: 0.56` was calibrated against
+  Exness's own recorded median of $0.200, and $0.200 on gold *is* Standard
+  pricing — Raw Spread quotes roughly half that and bills the difference as
+  commission. So the calibration and the zero commission describe the same
+  account, which is what makes the pair of them trustworthy rather than two
+  independent guesses that happen to coexist.
+
+  With that, every input in `costs.yaml` is now either measured or read off the
+  specification, except `slippage: 0.10` — a modelling assumption by nature, and
+  always will be.
 - **Known limitation, deliberately accepted:** spread is charged as ONE crossing
   at the ENTRY bar's spread. A position entered calm and stopped out during a
   news spike is charged the calm spread. Splitting it half-at-entry /

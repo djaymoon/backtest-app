@@ -28,10 +28,28 @@ pairs:
         - {name: london,  start: "10:00", end: "16:00", spread: 0.20}
         - {name: newyork, start: "16:00", end: "23:00", spread: 0.25}
       default: 0.45               # outside sessions (incl. rollover)
+    # DELIBERATELY ZERO, not unset. The target account is Exness **Standard**,
+    # which is spread-only — the cost is already inside the spread, so charging a
+    # commission on top would double-count it. This is the one place invariant 5
+    # ("costs are never zero by accident") is satisfied by a decision rather than
+    # a number, so it is asserted in tests/test_costs.py to keep it that way.
+    # Raw Spread / Zero accounts DO charge per lot — revisit if the account changes.
     commission_per_lot: 0.0       # round-turn, account currency
-    swap_long_per_lot_per_day: -30.0
-    swap_short_per_lot_per_day: 15.0
-    slippage: 0.10                # applied per fill, always adverse
+    # From the Exness XAUUSDm specification. Swap type is IN POINTS:
+    #   long  -482.5 pts x 0.001 $/pt x 100 oz/lot = -48.25 per lot per rollover
+    #   short      0.0 pts                         =   0.00
+    # Shorts earn NOTHING — they do not pay, but they are not paid either.
+    swap_long_per_lot_per_day: -48.25
+    swap_short_per_lot_per_day: 0.0
+    swap_schedule:                # rollovers charged, by weekday. Must sum to 7.
+      monday: 1                   # Wednesday carries triple to cover the
+      tuesday: 1                  # weekend's T+2 settlement; Sat/Sun charge
+      wednesday: 3                # nothing because the market is shut. Same
+      thursday: 1                 # weekly total as a calendar count, spread
+      friday: 1                   # across trades completely differently.
+      saturday: 0
+      sunday: 0
+    slippage: 0.10                # modelling assumption, not a spec value
 
   # Dukascopy-sourced gold (data/store/XAUUSD/, M1 + derived TFs).
   #
@@ -58,7 +76,25 @@ pairs:
       scale: 0.56                 # Dukascopy -> Exness, measured (see above)
       floor: 0.10                 # guards an implausibly tight quote
       fallback: 0.35              # bars recording no spread at all (0 points)
+    # DELIBERATELY ZERO, not unset. The target account is Exness **Standard**,
+    # which is spread-only — the cost is already inside the spread, so charging a
+    # commission on top would double-count it. This is the one place invariant 5
+    # ("costs are never zero by accident") is satisfied by a decision rather than
+    # a number, so it is asserted in tests/test_costs.py to keep it that way.
+    # Raw Spread / Zero accounts DO charge per lot — revisit if the account changes.
     commission_per_lot: 0.0       # round-turn, account currency
-    swap_long_per_lot_per_day: -30.0
-    swap_short_per_lot_per_day: 15.0
-    slippage: 0.10                # applied per fill, always adverse
+    # From the Exness XAUUSDm specification. Swap type is IN POINTS:
+    #   long  -482.5 pts x 0.001 $/pt x 100 oz/lot = -48.25 per lot per rollover
+    #   short      0.0 pts                         =   0.00
+    # Shorts earn NOTHING — they do not pay, but they are not paid either.
+    swap_long_per_lot_per_day: -48.25
+    swap_short_per_lot_per_day: 0.0
+    swap_schedule:                # rollovers charged, by weekday. Must sum to 7.
+      monday: 1                   # Wednesday carries triple to cover the
+      tuesday: 1                  # weekend's T+2 settlement; Sat/Sun charge
+      wednesday: 3                # nothing because the market is shut. Same
+      thursday: 1                 # weekly total as a calendar count, spread
+      friday: 1                   # across trades completely differently.
+      saturday: 0
+      sunday: 0
+    slippage: 0.10                # modelling assumption, not a spec value

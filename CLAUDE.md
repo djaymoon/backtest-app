@@ -198,10 +198,18 @@ written to disk; the engine never needs the dashboard.
    never update those constants to match new engine output, and never "improve"
    `strategies/ma_cross/`.
 5. **Costs are never zero by default**: a pair missing from `config/costs.yaml`
-   refuses to run. Commission, swap and slippage are still PLACEHOLDERS on every
-   pair and must be replaced with real Exness values. **Data source is not
-   execution venue** — candles may come from Dukascopy, but costs must model the
-   account you would actually trade on. XAUUSD's spread uses `mode: measured`,
+   refuses to run. Gold's spread and swap are now real (measured / read off the
+   Exness spec); `commission_per_lot` and `slippage` are the remaining
+   assumptions. **Data source is not execution venue** — candles may come from
+   Dukascopy, but costs must model the account you would actually trade on.
+   **Swap dominates any strategy holding overnight** — 97% of total costs and 61x
+   the spread on a 28-day-hold test — so swap errors matter far more than spread
+   errors. It is charged per weighted ROLLOVER, never per calendar day: the
+   market is shut Sat/Sun (0) and Wednesday carries triple (3) to cover T+2
+   weekend settlement. The weights sum to 7 per week, so a wrong schedule is
+   invisible in aggregate and lands entirely on individual trades — which is
+   exactly how the calendar-day version hid. `swap_schedule` must sum to 7 or
+   config load raises. XAUUSD's spread uses `mode: measured`,
    which charges each fill the spread the candle actually recorded, times a
    `scale` calibrating the provider's quotes to the venue's (0.56 for gold,
    measured over 2,817 days against Exness's own `<SPREAD>` column). `measured`

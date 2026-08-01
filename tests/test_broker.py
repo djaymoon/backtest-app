@@ -201,3 +201,42 @@ class TestMeasuredSpreadThroughTheBroker:
         # bar() omits `spread` entirely — must not become a free trade
         t = self._round_turn(bar("2024-01-02 10:00", 100.0, 101.0, 99.0, 100.5))
         assert t.spread_cost == pytest.approx(40.0)  # 0.40 fallback * 100
+
+
+GOLD_SWAP = CostModel(
+    pair="XAUUSD",
+    contract_size=100.0,
+    spread_mode="flat",
+    flat_spread=0.0,
+    sessions=(),
+    default_spread=0.0,
+    commission_per_lot=0.0,
+    swap_long_per_lot_per_day=-48.25,
+    swap_short_per_lot_per_day=0.0,
+    slippage=0.0,
+    swap_schedule=(1.0, 1.0, 3.0, 1.0, 1.0, 0.0, 0.0),  # Exness: Wednesday triple
+)
+
+
+class TestSwapScheduleThroughTheBroker:
+    def _hold(self, open_day, close_day, direction=1):
+        b = Broker(costs=GOLD_SWAP, starting_equity=10_000.0)
+        b.submit(EntrySignal(direction=direction, sl=50.0 if direction == 1 else 150.0))
+        b.process_bar(bar(f"{open_day} 10:00", 100.0, 101.0, 99.0, 100.0))
+        b.submit(ExitSignal())
+        b.process_bar(bar(f"{close_day} 10:00", 100.0, 101.0, 99.0, 100.0))
+        return b.trades[0]
+
+    def test_weekend_hold_charges_one_rollover_not_three(self):
+        """Fri -> Mon crosses three calendar midnights. The market is shut for
+        two of them, so only one rollover is charged."""
+        assert self._hold("2024-03-08", "2024-03-11").swap == pytest.approx(-48.25)
+
+    def test_wednesday_hold_charges_triple(self):
+        assert self._hold("2024-03-05", "2024-03-06").swap == pytest.approx(-48.25 * 3)
+
+    def test_a_full_week_costs_seven_days(self):
+        assert self._hold("2024-03-04", "2024-03-11").swap == pytest.approx(-48.25 * 7)
+
+    def test_short_gold_is_never_credited(self):
+        assert self._hold("2024-03-04", "2024-03-11", direction=-1).swap == 0.0

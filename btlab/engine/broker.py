@@ -157,8 +157,10 @@ class Broker:
         gross = (price - pos.entry_price) * pos.direction * cs * lots
         spread_cost = pos.spread_at_entry * cs * lots  # one crossing per round turn
         commission = self.costs.commission_per_lot * lots
-        nights = (pd.Timestamp(time).normalize() - pos.entry_time.normalize()).days
-        swap = self.costs.swap_for(pos.direction, nights, lots)  # signed: + is credit
+        # Not a raw calendar-day count: no rollover happens while the market is
+        # shut, and one weekday carries a triple charge. See rollovers_between().
+        rollovers = self.costs.rollovers_between(pos.entry_time, time)
+        swap = self.costs.swap_for(pos.direction, rollovers, lots)  # signed: + is credit
         slip_sides = 1 + (1 if pay_slippage else 0)  # entry always pays; exit if market/stop
         slippage_cost = self.costs.slippage * cs * lots * slip_sides
 

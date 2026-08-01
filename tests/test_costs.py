@@ -141,7 +141,145 @@ class TestConfigValidation:
         assert snap["spread_fallback"] == 0.35
 
 
+EXNESS = (1.0, 1.0, 3.0, 1.0, 1.0, 0.0, 0.0)  # Mon..Sun, Wednesday triple
+
+
+def swap_model(schedule=EXNESS, long=-48.25, short=0.0):
+    return CostModel(
+        pair="XAUUSD", contract_size=100, spread_mode="flat", flat_spread=0.0,
+        sessions=(), default_spread=0.0, commission_per_lot=0.0,
+        swap_long_per_lot_per_day=long, swap_short_per_lot_per_day=short,
+        slippage=0.0, swap_schedule=schedule,
+    )
+
+
+def naive_rollovers(model, a, b):
+    """Reference implementation: walk every midnight one at a time. The real one
+    is closed-form for O(1), so it is checked against this rather than trusted."""
+    a, b = pd.Timestamp(a).normalize(), pd.Timestamp(b).normalize()
+    total, d = 0.0, a + pd.Timedelta(days=1)
+    while d <= b:
+        total += model.swap_schedule[d.dayofweek]
+        d += pd.Timedelta(days=1)
+    return total
+
+
+class TestRolloverSchedule:
+    M = swap_model()
+
+    def test_same_day_costs_nothing(self):
+        assert self.M.rollovers_between("2024-03-05 09:00", "2024-03-05 17:00") == 0.0
+
+    def test_weekend_charges_nothing(self):
+        """Fri -> Mon crosses 3 calendar midnights but only ONE rollover: the
+        market is shut on Saturday and Sunday. A calendar count triples this."""
+        assert self.M.rollovers_between("2024-03-08", "2024-03-11") == 1.0
+
+    def test_wednesday_is_triple(self):
+        # Tue -> Wed is one midnight, but it is Wednesday's, so it carries 3
+        assert self.M.rollovers_between("2024-03-05", "2024-03-06") == 3.0
+
+    def test_ordinary_weeknight_is_single(self):
+        assert self.M.rollovers_between("2024-03-06", "2024-03-07") == 1.0
+
+    def test_a_full_week_is_seven_days_of_financing(self):
+        """The triple exists to cover the weekend, so a week must still cost 7 —
+        the same as a calendar count. That equality is why the error this fixes
+        is invisible in aggregate and shows up only per trade."""
+        assert self.M.rollovers_between("2024-03-04", "2024-03-11") == 7.0
+
+    def test_four_weeks_scales(self):
+        assert self.M.rollovers_between("2024-03-04", "2024-04-01") == 28.0
+
+    @pytest.mark.parametrize("start_dow", range(7))
+    @pytest.mark.parametrize("held", [1, 2, 3, 5, 6, 7, 8, 13, 21, 34, 100])
+    def test_closed_form_matches_naive_reference(self, start_dow, held):
+        start = pd.Timestamp("2024-03-04") + pd.Timedelta(days=start_dow)  # 03-04 is a Monday
+        end = start + pd.Timedelta(days=held)
+        assert self.M.rollovers_between(start, end) == naive_rollovers(self.M, start, end)
+
+    def test_default_schedule_reproduces_calendar_days(self):
+        """Every pair that declares no schedule must behave exactly as before —
+        this is what keeps the known-answer self-test valid."""
+        flat = swap_model(schedule=(1.0,) * 7)
+        for held in (1, 3, 7, 30):
+            a = pd.Timestamp("2024-03-08")
+            assert flat.rollovers_between(a, a + pd.Timedelta(days=held)) == held
+
+
+class TestSwapCash:
+    def test_long_pays_and_short_earns_nothing(self):
+        m = swap_model()
+        assert m.swap_for(1, 3.0, 1.0) == pytest.approx(-48.25 * 3)
+        assert m.swap_for(-1, 3.0, 1.0) == 0.0
+
+    def test_points_to_cash_conversion(self):
+        """-482.5 points x 0.001 $/pt x 100 oz/lot."""
+        assert -482.5 * 0.001 * 100 == pytest.approx(-48.25)
+
+    def test_scales_with_lots(self):
+        assert swap_model().swap_for(1, 1.0, 2.5) == pytest.approx(-48.25 * 2.5)
+
+
+class TestSwapScheduleConfig:
+    def test_schedule_must_sum_to_seven(self, tmp_path, monkeypatch):
+        cfg = {"pairs": {"X": {
+            "contract_size": 100, "spread": {"mode": "flat", "flat": 0.2},
+            "commission_per_lot": 0.0, "swap_long_per_lot_per_day": -48.25,
+            "swap_short_per_lot_per_day": 0.0, "slippage": 0.0,
+            "swap_schedule": {"monday": 1, "tuesday": 1, "wednesday": 1,
+                              "thursday": 1, "friday": 1, "saturday": 0, "sunday": 0},
+        }}}
+        path = tmp_path / "costs.yaml"
+        path.write_text(yaml.safe_dump(cfg))
+        monkeypatch.setattr(costs_mod, "COSTS_FILE", path)
+        costs_mod._load_config.cache_clear()
+        with pytest.raises(ValueError, match="sums to 5"):
+            get_cost_model("X")
+        costs_mod._load_config.cache_clear()
+
+    def test_absent_schedule_defaults_to_calendar_days(self, tmp_path, monkeypatch):
+        m = write_costs(tmp_path, monkeypatch, mode="flat", flat=0.2)
+        assert m.swap_schedule == (1.0,) * 7
+
+
 class TestRealConfig:
+    def test_gold_swap_matches_the_exness_specification(self):
+        for pair in ("XAUUSD", "XAUUSDm"):
+            m = get_cost_model(pair)
+            assert m.swap_long_per_lot_per_day == pytest.approx(-48.25), pair
+            assert m.swap_short_per_lot_per_day == 0.0, pair
+            assert m.swap_schedule == EXNESS, pair
+            assert m.contract_size == 100
+
+    def test_short_gold_earns_no_credit(self):
+        """The placeholder paid +15/night to hold shorts, which would have
+        manufactured a financing income stream that does not exist."""
+        assert get_cost_model("XAUUSD").swap_for(-1, 30.0, 1.0) == 0.0
+
+    def test_zero_commission_is_a_decision_not_an_omission(self):
+        """Invariant 5 says costs are never zero by accident. Commission is the
+        one input that is legitimately zero: the target account is Exness
+        Standard, which is spread-only, so the dealing cost already sits inside
+        the spread and charging again would double-count it.
+
+        Pinned so that a zero here always reads as 'Standard account' rather than
+        'nobody filled this in'. If the account ever moves to Raw Spread or Zero,
+        this test fails and asks the question."""
+        for pair in ("XAUUSD", "XAUUSDm"):
+            assert get_cost_model(pair).commission_per_lot == 0.0, pair
+
+    def test_measured_spread_level_is_consistent_with_a_standard_account(self):
+        """Cross-check on `scale`. It was calibrated against Exness's own recorded
+        spread (median $0.200), and $0.200 on gold is Standard-account pricing —
+        Raw Spread quotes roughly half that and bills the difference as
+        commission. So scale=0.56 and commission=0 describe the SAME account,
+        which is the consistency that makes the pair of them trustworthy."""
+        m = get_cost_model("XAUUSD")
+        typical = 327 * POINT * m.spread_scale  # the observed median minute
+        assert 0.15 < typical < 0.25
+        assert m.commission_per_lot == 0.0
+
     def test_xauusd_is_measured_and_calibrated(self):
         m = get_cost_model("XAUUSD")
         assert m.spread_mode == "measured"
