@@ -153,3 +153,79 @@ def test_unsorted_input_is_still_correct(feed) -> None:
     mf = MacroFeed(events, feed)
     assert mf.released(0)["key"].tolist() == ["first"]
     assert mf.released(1)["key"].tolist() == ["first", "second"]
+
+
+# --- the cached-view refactor -------------------------------------------------
+#
+# released() and next_release() answer from a per-filter cached frame rather
+# than rebuilding one per call, because the rebuild was quadratic in
+# bars x events and made M1 runs impossible. These pin the answers against a
+# naive implementation so the optimisation cannot drift from the meaning.
+
+def _naive_released(events, feed, i, *, scope=None, impact=None, n=None):
+    """Obviously-correct reference: filter, cut at the clock, take the tail."""
+    clock = pd.Timestamp(feed.entry_closes[i])
+    out = events.sort_values("release_time").reset_index(drop=True)
+    out = out[out["release_time"] < clock]          # strictly before, as documented
+    if scope is not None:
+        out = out[out["scope"].isin([scope] if isinstance(scope, str) else scope)]
+    if impact is not None:
+        out = out[out["impact"].isin([impact] if isinstance(impact, str) else impact)]
+    return out if n is None else out.iloc[len(out) - min(n, len(out)):]
+
+
+@pytest.fixture
+def busy():
+    """Enough bars and events that a per-filter cache is actually exercised."""
+    days = pd.date_range("2020-01-01", periods=30, freq="D")
+    feed = Feed({"D1": _candles(days)}, entry_tf="D1")
+    rows = []
+    for n, day in enumerate(days):
+        for scope, impact in (("USD", "high"), ("USD", "low"), ("EUR", "high")):
+            ts = (day + pd.Timedelta(hours=12)).strftime("%Y-%m-%d %H:%M")
+            rows.append((ts, ts, scope, f"{scope}-{impact}-{n}", impact, float(n)))
+    return _macro(rows), feed
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"scope": "USD"},
+    {"impact": "high"},
+    {"scope": ["USD", "EUR"], "impact": "high"},
+    {"scope": "USD", "n": 1},
+    {"scope": "USD", "n": 5},
+    {"n": 100},                       # n larger than the released set
+    {"scope": "GBP"},                 # filter that matches nothing
+])
+def test_released_matches_a_naive_implementation_at_every_bar(busy, kwargs) -> None:
+    events, feed = busy
+    mf = MacroFeed(events, feed)
+    for i in range(len(feed)):
+        got = mf.released(i, **kwargs)
+        want = _naive_released(events, feed, i, **kwargs)
+        assert got["key"].tolist() == want["key"].tolist(), f"bar {i}, {kwargs}"
+        assert got["actual"].tolist() == want["actual"].tolist(), f"bar {i}, {kwargs}"
+
+
+def test_released_view_is_not_corrupted_by_repeated_calls(busy) -> None:
+    """The cached frame is reused for the whole run, so any accidental mutation
+    would poison every later bar rather than one call."""
+    events, feed = busy
+    mf = MacroFeed(events, feed)
+
+    first = mf.released(20, scope="USD")["actual"].tolist()
+    for i in range(len(feed)):                     # walk the whole run
+        mf.released(i, scope="USD")
+        mf.upcoming(i, pd.Timedelta(days=3), scope="USD")
+    assert mf.released(20, scope="USD")["actual"].tolist() == first
+
+
+def test_next_release_matches_a_naive_scan_at_every_bar(busy) -> None:
+    events, feed = busy
+    mf = MacroFeed(events, feed)
+    ordered = events.sort_values("event_time").reset_index(drop=True)
+    for i in range(len(feed)):
+        clock = pd.Timestamp(feed.entry_closes[i])
+        ahead = ordered[(ordered["event_time"] >= clock) & (ordered["scope"] == "USD")]
+        want = None if ahead.empty else ahead["event_time"].iloc[0]
+        assert mf.next_release(i, scope="USD") == want, f"bar {i}"

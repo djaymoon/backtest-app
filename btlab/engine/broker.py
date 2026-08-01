@@ -70,10 +70,17 @@ class Broker:
     trades: list[ClosedTrade] = field(default_factory=list)
     skipped_signals: int = 0
     _pending: EntrySignal | ExitSignal | None = None
+    # Running total of realised P&L, accumulated in _close() in trade order.
+    # This used to be `sum(t.pnl for t in self.trades)` computed on every access,
+    # which the engine loop reads once per bar — O(bars x trades). Harmless at D1
+    # (~4k bars), but at M1 (4.4M bars) it dominates everything and a backtest
+    # never finishes. Accumulation order is unchanged, so results are unchanged;
+    # tests/test_selftest_ma_cross.py is the guarantee of that.
+    _realized_pnl: float = 0.0
 
     @property
     def closed_equity(self) -> float:
-        return self.starting_equity + sum(t.pnl for t in self.trades)
+        return self.starting_equity + self._realized_pnl
 
     def submit(self, signal: EntrySignal | ExitSignal | None) -> None:
         """Called by the engine with the strategy's signal for the just-closed bar."""
@@ -110,7 +117,10 @@ class Broker:
                 tp=sig.tp,
                 note=sig.note,
                 overlays=sig.overlays,
-                spread_at_entry=self.costs.spread_at(time),
+                # The fill happens at THIS bar's open, so this bar's recorded
+                # spread is the one the market actually showed at that moment.
+                # flat/session modes ignore it and fall back to time-of-day.
+                spread_at_entry=self.costs.spread_for(time, bar.get("spread")),
             )
 
         # 3) SL/TP against this candle's range (includes the fill candle)
@@ -180,6 +190,7 @@ class Broker:
                 overlays=pos.overlays,
             )
         )
+        self._realized_pnl += self.trades[-1].pnl
         self.position = None
 
     def unrealized(self, close_price: float) -> float:

@@ -91,6 +91,37 @@ def test_filters_narrow_the_universe(sandbox) -> None:
     assert load_macro("train", scopes=["USD"], impacts=["high"])["key"].tolist() == ["high usd"]
 
 
+def test_impact_filter_does_not_silently_delete_positioning_data(sandbox) -> None:
+    """Impact is a CALENDAR concept. Every COT row has a null impact, so an
+    unconditional impact filter drops all of it — a strategy declaring
+    impacts=["high"] alongside kinds=["calendar","cot"] would receive zero
+    positioning rows while believing it had asked for them. Non-calendar kinds
+    must pass the impact filter untouched."""
+    make_macro_store(sandbox, [
+        _cal("high usd", datetime(2020, 1, 1, tzinfo=UTC), scope="USD", impact="high"),
+        _cal("low usd", datetime(2020, 1, 2, tzinfo=UTC), scope="USD", impact="low"),
+        _cot("GOLD", datetime(2020, 1, 7, tzinfo=UTC), datetime(2020, 1, 10, tzinfo=UTC)),
+    ])
+
+    got = load_macro("train", impacts=["high"])
+    assert got["key"].tolist() == ["high usd", "GOLD"]
+    assert got[got["kind"] == "cot"]["impact"].isna().all()
+
+    # and the calendar side is still filtered exactly as before
+    assert load_macro("train", impacts=["high"], kinds=["calendar"])["key"].tolist() == ["high usd"]
+
+
+def test_unrated_calendar_rows_still_fail_an_impact_filter(sandbox) -> None:
+    """The exemption above is for kinds that have no impact concept, not a
+    general 'nulls pass' rule: an unrated RELEASE genuinely does not satisfy
+    a request for high-impact ones."""
+    make_macro_store(sandbox, [
+        _cal("rated", datetime(2020, 1, 1, tzinfo=UTC), impact="high"),
+        _cal("unrated", datetime(2020, 1, 2, tzinfo=UTC), impact=None),
+    ])
+    assert load_macro("train", impacts=["high"])["key"].tolist() == ["rated"]
+
+
 def test_output_is_broker_time_and_tz_naive(sandbox) -> None:
     """Candles are tz-naive broker time. If macro came back tz-aware, every
     comparison against a candle timestamp would raise or silently misalign."""

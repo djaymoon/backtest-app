@@ -67,7 +67,17 @@ class MacroFeed:
         # filter must not cost O(events) each time. For a given filter we cache
         # the sorted row positions matching it; a second searchsorted then turns
         # "the released rows matching this filter" into a slice of that array.
-        self._positions_cache: dict[tuple, np.ndarray] = {}
+        #
+        # We cache the matching SUB-FRAME alongside those positions, so that
+        # released() can hand back `view.iloc[lo:k]` rather than rebuilding a
+        # frame with .take() on every call. take() copies k rows, and k grows
+        # monotonically through a run, so the old form was quadratic in
+        # bars x events: 5.7ms per bar at k~15k, which is ~5 hours over a 3.2M-bar
+        # M1 split and invisible at the 3.8k bars of D1 this was first written
+        # against. The iloc slice is flat in k (~75us) because it does not copy.
+        # This mirrors Feed.visible(), which slices its cached frame the same way.
+        self._view_cache: dict[tuple, tuple[pd.DataFrame, np.ndarray]] = {}
+        self._event_positions_cache: dict[tuple, np.ndarray] = {}
 
     def __len__(self) -> int:
         return len(self._by_release)
@@ -76,14 +86,20 @@ class MacroFeed:
 
     def released(self, i: int, *, scope=None, impact=None, kind=None,
                  n: int | None = None) -> pd.DataFrame:
-        """Events already public as of entry candle i's close, oldest first."""
+        """Events already public as of entry candle i's close, oldest first.
+
+        The returned frame is a slice of a cached frame, exactly as
+        Feed.visible() is — read it, do not mutate it.
+        """
         count = int(self._released_counts[i])
-        positions = self._positions(scope, impact, kind)
+        view, positions = self._view(scope, impact, kind)
         # positions is sorted, so this is the number of matching rows that are
         # also released — no scan over the prefix
         k = int(np.searchsorted(positions, count, side="left"))
-        selected = positions[:k] if n is None else positions[max(0, k - n):k]
-        return self._by_release.take(selected)
+        # view's rows are positions' rows in the same order, so slicing view by
+        # rank is identical to taking positions[lo:k] out of _by_release
+        lo = 0 if n is None else max(0, k - n)
+        return view.iloc[lo:k]
 
     def upcoming(self, i: int, within: pd.Timedelta, *, scope=None, impact=None,
                  kind=None) -> pd.DataFrame:
@@ -113,10 +129,21 @@ class MacroFeed:
         return masked
 
     def next_release(self, i: int, *, scope=None, impact=None, kind=None):
-        """Time of the next scheduled event, or None. Convenience over upcoming()."""
+        """Time of the next scheduled event, or None. Convenience over upcoming().
+
+        Filters the SCHEDULE once per distinct filter, not once per bar: the
+        naive form re-filters the whole forward tail on every call, which is
+        O(events) per bar and so the same quadratic that released() used to
+        carry — worse here, since the tail is longest at the start of a run.
+        """
         lo = int(self._ahead_starts[i])
-        tail = self._apply_filters(self._by_event.iloc[lo:], scope, impact, kind)
-        return None if tail.empty else tail["event_time"].iloc[0]
+        positions = self._event_positions(scope, impact, kind)
+        # positions index into _by_event (event-time order) and are sorted, so
+        # the first one at or past lo is the next matching scheduled event
+        j = int(np.searchsorted(positions, lo, side="left"))
+        if j >= len(positions):
+            return None
+        return pd.Timestamp(self._event_times[positions[j]])
 
     # --- internals -----------------------------------------------------------
 
@@ -124,10 +151,15 @@ class MacroFeed:
         """Close time of entry candle i — 'now', same clock the Feed uses."""
         return pd.Timestamp(self._entry_closes[i])
 
-    def _positions(self, scope, impact, kind) -> np.ndarray:
-        """Sorted row positions in _by_release matching a filter, memoized."""
+    def _view(self, scope, impact, kind) -> tuple[pd.DataFrame, np.ndarray]:
+        """The _by_release rows matching a filter, plus their sorted positions.
+
+        Both are built once per distinct filter and reused for the rest of the
+        run — the positions to locate the release boundary, the frame so that
+        returning rows costs a slice rather than a copy.
+        """
         key = (_key_of(scope), _key_of(impact), _key_of(kind))
-        cached = self._positions_cache.get(key)
+        cached = self._view_cache.get(key)
         if cached is None:
             frame = self._by_release
             mask = np.ones(len(frame), dtype=bool)
@@ -137,8 +169,30 @@ class MacroFeed:
                 mask &= frame["impact"].isin(_as_list(impact)).to_numpy()
             if kind is not None:
                 mask &= frame["kind"].isin(_as_list(kind)).to_numpy()
+            positions = np.flatnonzero(mask)
+            cached = (frame.take(positions), positions)
+            self._view_cache[key] = cached
+        return cached
+
+    def _event_positions(self, scope, impact, kind) -> np.ndarray:
+        """The _view() equivalent for the schedule, ordered by event_time.
+
+        Only positions are needed here — next_release() reads a single
+        timestamp, so there is nothing to slice a frame for.
+        """
+        key = (_key_of(scope), _key_of(impact), _key_of(kind))
+        cached = self._event_positions_cache.get(key)
+        if cached is None:
+            frame = self._by_event
+            mask = np.ones(len(frame), dtype=bool)
+            if scope is not None:
+                mask &= frame["scope"].isin(_as_list(scope)).to_numpy()
+            if impact is not None:
+                mask &= frame["impact"].isin(_as_list(impact)).to_numpy()
+            if kind is not None:
+                mask &= frame["kind"].isin(_as_list(kind)).to_numpy()
             cached = np.flatnonzero(mask)
-            self._positions_cache[key] = cached
+            self._event_positions_cache[key] = cached
         return cached
 
     @staticmethod

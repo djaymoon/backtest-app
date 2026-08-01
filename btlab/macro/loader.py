@@ -120,7 +120,17 @@ def load_macro(
     if kinds:
         out = out[out["kind"].isin(kinds)]
     if impacts:
-        out = out[out["impact"].isin(impacts)]
+        # IMPACT IS A CALENDAR CONCEPT, so it may only filter calendar rows.
+        # Positioning data carries no impact rating — every COT row has a null
+        # impact — so an unconditional isin() drops all of it. A strategy asking
+        # for `impacts=["high"], kinds=["calendar", "cot"]` would then receive
+        # zero positioning rows while believing it had declared them, which is
+        # the silent-empty failure the whole declaration mechanism exists to
+        # prevent. Non-calendar kinds pass the impact filter untouched.
+        #
+        # Calendar rows with a null impact still fail this filter, which is
+        # correct: an unrated release genuinely does not satisfy "high".
+        out = out[(out["kind"] != "calendar") | out["impact"].isin(impacts)]
 
     lo, hi = (None, None) if mode == "display" else get_splits()[mode]
 

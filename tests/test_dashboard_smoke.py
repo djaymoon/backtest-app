@@ -42,10 +42,10 @@ def fresh_caches():
     # common.py, not in page modules.
     from dashboard import common
 
-    for cache in (common.runs_df, common.run_record, common.macro_df):
+    for cache in (common.runs_df, common.run_record, common.macro_df, common.cot_df):
         cache.clear()
     yield
-    for cache in (common.runs_df, common.run_record, common.macro_df):
+    for cache in (common.runs_df, common.run_record, common.macro_df, common.cot_df):
         cache.clear()
 
 
@@ -62,12 +62,27 @@ def populated(trending_store):  # noqa: F811
             event_ts_utc=datetime(2021, 6, 4, 13, 30, tzinfo=timezone.utc),
             release_ts_utc=datetime(2021, 6, 4, 13, 30, tzinfo=timezone.utc),
         ),
-        MacroEvent(
-            source="cftc_cot", kind="cot", scope="XAU", key="GOLD - COMMODITY EXCHANGE INC.",
-            country="US",
-            event_ts_utc=datetime(2021, 6, 1, tzinfo=timezone.utc),
-            release_ts_utc=datetime(2021, 6, 4, 19, 30, tzinfo=timezone.utc),
-        ),
+        # three consecutive weekly reports: the Macro page renders COT as the
+        # CHANGE between reports, so one row alone would not exercise the deltas
+        *[
+            MacroEvent(
+                source="cftc_cot", kind="cot", scope="XAU",
+                key="GOLD - COMMODITY EXCHANGE INC.", country="US",
+                event_ts_utc=datetime(2021, 6, day, tzinfo=timezone.utc),
+                release_ts_utc=datetime(2021, 6, day + 3, 19, 30, tzinfo=timezone.utc),
+                payload={
+                    "report_date": f"2021-06-{day:02d}",
+                    "noncomm_long": 200_000.0 + step * 1_000,
+                    "noncomm_short": 50_000.0 - step * 400,
+                    "noncomm_net": 150_000.0 + step * 1_400,
+                    "comm_long": 80_000.0,
+                    "comm_short": 240_000.0 + step * 1_500,
+                    "comm_net": -160_000.0 - step * 1_500,
+                    "open_interest": 400_000.0 + step * 2_000,
+                },
+            )
+            for step, day in enumerate((1, 8, 15))
+        ],
     ])
     return trending_store
 
@@ -116,6 +131,139 @@ async def test_comparison_renders_with_two_runs_selected(populated, user: User) 
     picker = list(user.find(ui.select).elements)[0]
     picker.set_value(run_ids[:2])
     await user.should_see(content="METRICS")
+
+
+async def test_macro_month_tab_filters_events(populated, user: User) -> None:
+    """The events table is a newest-first cut, so without month tabs a year's
+    worth of events only ever shows its last few weeks. Clicking a month must
+    scope the table to that month; a month with no events is not clickable."""
+    await user.open("/macro")
+    await user.should_see(content="EVENTS · BROKER TIME · ALL YEARS")
+
+    user.find(marker="tab:Jun").click()
+    await user.should_see(content="EVENTS · BROKER TIME · JUN · ALL YEARS")
+
+    # both fixture events are June 2021; January is empty and therefore dim
+    jan = user.find(marker="tab:Jan").elements.pop()
+    assert "off" in jan.classes and "click" not in jan._event_listeners
+
+
+async def test_macro_cot_card_shows_week_over_week_change(populated, user: User) -> None:
+    """COT rows carry no actual/forecast/previous, so the calendar table shows
+    them as blanks. The positioning card is where they become readable, and what
+    it must show is the CHANGE between reports, not just the level."""
+    await user.open("/macro")
+    await user.should_see(content="COT · XAU · CHANGE IN TRADER POSITIONS")
+
+    from nicegui import ui
+    # "NC LONG" is unique to the per-scope history; the cross-scope summary card
+    # above it also carries an "NC NET" column and would otherwise match here
+    tables = [e.content for e in user.find(ui.html).elements if "NC LONG" in str(e.content)]
+    assert len(tables) == 1
+    body = tables[0]
+    # newest report first: noncomm net 152,800 = 150,000 + 2 * 1,400, up 1,400
+    assert "152,800" in body
+    assert "+1,400" in body and "−1,500" in body   # comm net moved the other way
+    # the oldest report in the store has no predecessor: its deltas must be blank,
+    # not zero — a fabricated zero would read as "traders did nothing that week"
+    assert body.count("<tr><td>") == 3
+    assert body.rstrip().endswith('<td class="num">—</td></tr></tbody></table>')
+
+
+def _cot_series(scope: str, key: str, base: float):
+    """Three consecutive weekly reports for one scope."""
+    return [
+        MacroEvent(
+            source="cftc_cot", kind="cot", scope=scope, key=key, country="US",
+            event_ts_utc=datetime(2021, 6, day, tzinfo=timezone.utc),
+            release_ts_utc=datetime(2021, 6, day + 3, 19, 30, tzinfo=timezone.utc),
+            payload={"report_date": f"2021-06-{day:02d}",
+                     "noncomm_long": base + step * 1_000,
+                     "noncomm_short": base / 4,
+                     "noncomm_net": base + step * 1_400,
+                     "comm_long": base / 2, "comm_short": base,
+                     "comm_net": -base - step * 1_500,
+                     "open_interest": base * 2 + step * 2_000},
+        )
+        for step, day in enumerate((1, 8, 15))
+    ]
+
+
+@pytest.fixture
+def many_cot_scopes(populated):
+    """More COT scopes than the page will render histories for, plus a calendar
+    event — so the store carries both kinds, as the real one now does."""
+    make_macro_store(populated, [
+        MacroEvent(
+            source="mt5_calendar", kind="calendar", scope="USD", key="Nonfarm Payrolls",
+            country="US", impact="high", actual=250.0, forecast=240.0, previous=230.0,
+            event_ts_utc=datetime(2021, 6, 4, 13, 30, tzinfo=timezone.utc),
+            release_ts_utc=datetime(2021, 6, 4, 13, 30, tzinfo=timezone.utc),
+        ),
+        *_cot_series("XAU", "GOLD - COMMODITY EXCHANGE INC.", 150_000.0),
+        *_cot_series("DXY", "USD INDEX - ICE FUTURES U.S.", 20_000.0),
+        *_cot_series("GBP", "BRITISH POUND - CHICAGO MERCANTILE EXCHANGE", 40_000.0),
+    ])
+    return populated
+
+
+async def test_cot_summary_compares_every_scope_in_one_card(many_cot_scopes, user: User) -> None:
+    """The cross-scope read — long gold while short the dollar — is the thing a
+    per-scope history cannot show. One row per scope, latest report each."""
+    await user.open("/macro")
+    await user.should_see(content="COT · LATEST POSITIONING BY SCOPE")
+    await user.should_see(content="3 SCOPES")
+
+
+async def test_cot_histories_are_suppressed_when_scopes_are_many(
+    many_cot_scopes, user: User
+) -> None:
+    """Seven COT scopes would be ~180 rows of dense table and would bury the
+    page. Above the threshold only the comparison card renders, and the page
+    says how to get the detail rather than silently omitting it."""
+    await user.open("/macro")
+    await user.should_not_see(content="CHANGE IN TRADER POSITIONS")
+    await user.should_see(content="Filter to 2 scope(s) or fewer")
+
+
+async def test_cot_history_still_renders_for_a_single_scope(populated, user: User) -> None:
+    """The other side of that branch: one scope in view keeps its full weekly
+    history, so the threshold cannot silently hide everything."""
+    await user.open("/macro")
+    await user.should_see(content="COT · LATEST POSITIONING BY SCOPE")
+    await user.should_see(content="COT · XAU · CHANGE IN TRADER POSITIONS")
+
+
+async def test_coverage_separates_kinds_within_one_scope(many_cot_scopes, user: User) -> None:
+    """A scope carrying both calendar and positioning must not be blended into
+    one coverage row: the two have completely different shapes, and a kind that
+    stops early would hide behind the one that continues."""
+    await user.open("/macro")
+    await user.should_see(content="COVERAGE")
+    await user.should_see(content="4 SCOPES · 2 KINDS")
+
+
+def test_cot_change_is_computed_across_a_contract_rename(monkeypatch) -> None:
+    """A renamed contract is ONE series (config/macro.yaml lists both names under
+    one scope). Grouping the deltas by market name instead of scope would
+    silently drop the change across the rename week."""
+    import pandas as pd
+    from dashboard import common
+
+    frame = pd.DataFrame([
+        {"source": "cftc_cot", "scope": "WTI", "key": "CRUDE OIL, LIGHT SWEET",
+         "event_time": pd.Timestamp("2022-02-01"), "release_time": pd.Timestamp("2022-02-04"),
+         "payload": '{"noncomm_net": 100.0}'},
+        {"source": "cftc_cot", "scope": "WTI", "key": "WTI-PHYSICAL",
+         "event_time": pd.Timestamp("2022-02-08"), "release_time": pd.Timestamp("2022-02-11"),
+         "payload": '{"noncomm_net": 140.0}'},
+    ])
+    monkeypatch.setattr(common, "macro_df", lambda: frame)
+    common.cot_df.clear()
+
+    deltas = common.cot_df()["d_noncomm_net"].tolist()
+    assert pd.isna(deltas[0])   # nothing before the first report to diff against
+    assert deltas[1] == 40.0    # the change survives the rename
 
 
 async def test_trade_inspector_renders_second_trade(populated, user: User) -> None:

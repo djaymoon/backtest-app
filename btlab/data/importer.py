@@ -93,8 +93,12 @@ def read_mt5_csv(path) -> pd.DataFrame:
             "spread": df.get("SPREAD", 0),
         }
     )
-    for col in ("tick_volume", "real_volume", "spread"):
+    for col in ("tick_volume", "spread"):
         out[col] = out[col].astype("int64")
+    # real_volume is float across the whole store: MT5 reports an integer here,
+    # but tick-derived providers (see dukascopy.py) report fractional volume, and
+    # an int64 cast would silently truncate every one of those rows to zero.
+    out["real_volume"] = out["real_volume"].astype("float64")
     return out.sort_values("time").reset_index(drop=True)
 
 
@@ -118,7 +122,15 @@ def import_csv(path, sunday_policy: str = "keep") -> ImportReport:
     path = Path(path)
     if not path.is_absolute() and not path.exists():
         path = RAW_DIR / path  # allow bare filenames relative to data/raw
-    pair, tf = parse_filename(path.name)
+    try:
+        pair, tf = parse_filename(path.name)
+    except ValueError as exc:
+        # An unrecognisable name is a hard error for a DIRECT import, but must not
+        # be able to abort import_all() half-way through a batch.
+        report = ImportReport(source=path.name, pair="?", timeframe="?", status="quarantined")
+        report.errors.append(str(exc))
+        _write_quarantine_report(report)
+        return report
     report = ImportReport(source=path.name, pair=pair, timeframe=tf, status="quarantined")
 
     try:
@@ -162,10 +174,21 @@ def _write_quarantine_report(report: ImportReport) -> None:
 
 
 def import_all(raw_dir=None, sunday_policy: str = "keep") -> list[ImportReport]:
-    """Import every CSV in data/raw. Returns one report per file."""
+    """Import every MT5 CSV in data/raw. Returns one report per file.
+
+    Dukascopy exports live in the same directory but are skipped here: they are
+    M1 sources that must be paired bid+ask and fanned out into every derived
+    timeframe, which is a different contract. Import them with
+    `python -m btlab.data.dukascopy`.
+    """
+    from btlab.data.dukascopy import is_dukascopy_filename
+
     raw_dir = raw_dir or RAW_DIR
     reports = []
     for csv in sorted(raw_dir.glob("*.csv")):
+        if is_dukascopy_filename(csv.name):
+            print(f"[SKIP] {csv.name} — Dukascopy export; run `python -m btlab.data.dukascopy`")
+            continue
         reports.append(import_csv(csv, sunday_policy=sunday_policy))
     return reports
 

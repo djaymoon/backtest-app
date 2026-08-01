@@ -257,6 +257,37 @@ a:focus-visible, button:focus-visible {{
   font-weight: 600;
 }}
 
+/* printed tab strip: one-of-N period filter */
+.pt-tabs {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0;
+  border-bottom: 1px solid var(--line);
+  width: 100%;
+  margin-bottom: 2px;
+}}
+.pt-tab {{
+  font-family: {MONO};
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-soft);
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 6px 11px;
+  margin-bottom: -1px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}}
+.pt-tab:hover {{ color: var(--ink); background: {hex_rgba("line", 0.25)}; }}
+.pt-tab.on {{ color: var(--ink); border-bottom-color: var(--ink); }}
+.pt-tab.off {{ color: {hex_rgba("ink_soft", 0.4)}; pointer-events: none; }}
+.pt-tabs-plain {{ border-bottom: 0; margin: 4px 0 0; }}
+.pt-tabs-plain .pt-tab {{ padding-left: 0; }}
+
 /* dense mono run table (receipt rows) */
 .pt-table {{
   width: 100%;
@@ -400,6 +431,31 @@ def card(label: str, right: str = "", key: str | None = None):
     with ui.column().classes("pt-card") as c:
         ui.html(f'<div class="pt-cardhead"><span>{esc(label)}</span><span>{right}</span></div>')
         yield c
+
+
+def tab_strip(items: list[tuple[str, object, bool]], current, on_select) -> None:
+    """One-of-N filter row, printed-tab styling. Items are
+    `(label, value, enabled)`; the item whose value equals `current` is the
+    active tab. Disabled items render dim and unclickable — that is how a
+    period with no rows under the current filters shows itself."""
+    with ui.element("div").classes("pt-tabs"):
+        for label, value, enabled in items:
+            classes = "pt-tab"
+            if value == current:
+                classes += " on"
+            if not enabled:
+                classes += " off"
+            tab = ui.html(esc(label), tag="button").classes(classes).mark(f"tab:{label}")
+            if enabled:
+                tab.on("click", lambda _, v=value: on_select(v))
+
+
+def mono_button(label: str, on_click) -> None:
+    """Small flat mono button, same printed treatment as a tab. For the rare
+    in-card action (paging a long table) — never for anything that writes."""
+    with ui.element("div").classes("pt-tabs pt-tabs-plain"):
+        ui.html(esc(label), tag="button").classes("pt-tab").on(
+            "click", lambda _: on_click())
 
 
 def hero(items: list[tuple[str, str, str, str]]) -> None:

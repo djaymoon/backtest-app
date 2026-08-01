@@ -23,10 +23,32 @@ venv/
 results/
 data/quarantine/
 
+# --- Bulk tick-derived data --------------------------------------------------
+# Added when the Dukascopy M1 feed landed (2026-08-01). The policy below was
+# written when the whole of data/raw/ was a 230 KB daily CSV; M1 changes the
+# arithmetic completely:
+#
+#   data/raw/XAUUSD_1 Min_{Ask,Bid}_*.csv   273.8 MB each
+#   data/store/XAUUSD/M1.parquet            124.8 MB
+#
+# All three are over GitHub's hard 100 MB per-file limit and would be rejected
+# on push, and together they would put ~850 MB into history permanently. They
+# are also the most re-obtainable things here — a fresh Dukascopy export.
+#
+# The derived timeframes actually used for research (H1 and up, ~4.5 MB total)
+# stay tracked, so a fresh clone is still runnable without a 550 MB download.
+# Re-materialize the rest with `python -m btlab.data.dukascopy`.
+data/raw/*_1 Min_*.csv
+data/store/*/M1.parquet
+data/store/*/M5.parquet
+data/store/*/M15.parquet
+data/store/*/M30.parquet
+
 # --- What is deliberately NOT ignored ----------------------------------------
-# data/raw/            MT5 CSV exports — irreplaceable, re-exporting is manual
+# data/raw/*.csv       MT5 CSV exports — irreplaceable, re-exporting is manual
+#                      (the Dukascopy M1 exports above are the one exception)
 # data/macro/raw/      MT5 calendar TSV export — same
-# data/store/          derived, but small, and keeps a fresh clone runnable
+# data/store/          derived, but small at H1+, and keeps a fresh clone runnable
 # data/macro/events.parquet
 #                      derived, BUT its COT rows came from the CFTC over the
 #                      network and are not rebuildable offline; the CFTC also

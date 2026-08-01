@@ -144,3 +144,60 @@ class TestSessionSpread:
         assert cm.spread_at(pd.Timestamp("2024-01-02 05:00")) == 0.35
         assert cm.spread_at(pd.Timestamp("2024-01-02 10:00")) == 0.20
         assert cm.spread_at(pd.Timestamp("2024-01-02 23:30")) == 0.45  # rollover -> default
+
+
+MEASURED = CostModel(
+    pair="TEST",
+    contract_size=100.0,
+    spread_mode="measured",
+    flat_spread=0.0,
+    sessions=(),
+    default_spread=0.0,
+    commission_per_lot=0.0,
+    swap_long_per_lot_per_day=0.0,
+    swap_short_per_lot_per_day=0.0,
+    slippage=0.0,
+    spread_scale=0.5,
+    spread_floor=0.0,
+    spread_fallback=0.40,
+)
+
+
+def spread_bar(time, o, h, l, c, spread):
+    s = bar(time, o, h, l, c)
+    s["spread"] = spread
+    return s
+
+
+class TestMeasuredSpreadThroughTheBroker:
+    """The bar carrying the fill is the one whose spread gets charged."""
+
+    def _round_turn(self, entry_bar):
+        b = Broker(costs=MEASURED, starting_equity=10_000.0)
+        b.submit(EntrySignal(direction=1, sl=50.0))
+        b.process_bar(entry_bar)
+        b.submit(ExitSignal())
+        b.process_bar(spread_bar("2024-01-02 11:00", 101.0, 101.0, 100.0, 100.5, 9999))
+        return b.trades[0]
+
+    def test_entry_bar_spread_is_charged(self):
+        t = self._round_turn(spread_bar("2024-01-02 10:00", 100.0, 101.0, 99.0, 100.5, 400))
+        # 400 pts * 0.001 * 0.5 scale = 0.20, on 100 units * 1 lot
+        assert t.spread_cost == pytest.approx(20.0)
+
+    def test_a_wider_bar_costs_proportionally_more(self):
+        tight = self._round_turn(spread_bar("2024-01-02 10:00", 100.0, 101.0, 99.0, 100.5, 300))
+        wide = self._round_turn(spread_bar("2024-01-02 10:00", 100.0, 101.0, 99.0, 100.5, 3000))
+        assert wide.spread_cost == pytest.approx(10 * tight.spread_cost)
+
+    def test_exit_bar_spread_is_not_charged(self):
+        """Documented limitation: one crossing, at the ENTRY spread. A position
+        entered calm and stopped out during a spike is charged the calm spread.
+        Pinned so the behaviour is a recorded decision, not an accident."""
+        t = self._round_turn(spread_bar("2024-01-02 10:00", 100.0, 101.0, 99.0, 100.5, 400))
+        assert t.spread_cost == pytest.approx(20.0)  # not affected by the 9999 exit bar
+
+    def test_bar_without_spread_column_falls_back(self):
+        # bar() omits `spread` entirely — must not become a free trade
+        t = self._round_turn(bar("2024-01-02 10:00", 100.0, 101.0, 99.0, 100.5))
+        assert t.spread_cost == pytest.approx(40.0)  # 0.40 fallback * 100

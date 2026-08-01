@@ -153,6 +153,36 @@ def test_holdout_macro_refused_without_flag(macro_strategy) -> None:
         run_batch(dict(CONFIG, mode="holdout"))
 
 
+def test_declaration_matching_nothing_fails_loudly(macro_strategy) -> None:
+    """The sibling of test_undeclared_macro_use_fails_loudly. A universe that
+    resolves to zero rows is a bug in the declaration, not a quiet market: left
+    alone the strategy runs, trades, and looks unprofitable rather than broken.
+
+    macro_probe declares scopes=["USD"], impacts=["high"]; a store holding only
+    low-impact EUR events matches none of it."""
+    make_macro_store(macro_strategy, [
+        _cal("EUR retail", (2020, 1, 3, 13, 30), scope="EUR", impact="low"),
+    ])
+    with pytest.raises(ValueError, match="matched no events"):
+        run_batch(CONFIG)
+
+
+def test_cot_only_scope_survives_an_impact_declaration(macro_strategy) -> None:
+    """The concrete case the impact/kind fix exists for. XAU and WTI carry COT
+    rows and no calendar rows, so pairing either with an impact declaration
+    used to empty the universe — now caught by the raise above if it ever
+    regresses, and here proven to load."""
+    from btlab.macro.loader import load_macro
+
+    make_macro_store(macro_strategy, [
+        MacroEvent(source="cftc_cot", kind="cot", scope="XAU", key="GOLD",
+                   country="US", event_ts_utc=datetime(2020, 1, 7, tzinfo=UTC),
+                   release_ts_utc=datetime(2020, 1, 10, 20, 30, tzinfo=UTC)),
+    ])
+    got = load_macro("train", scopes=["XAU"], impacts=["high"])
+    assert got["key"].tolist() == ["GOLD"]
+
+
 def test_undeclared_macro_use_fails_loudly() -> None:
     """Asking for macro without declaring it raises, rather than handing back a
     silently empty frame that would make a broken strategy merely look flat."""

@@ -1,0 +1,118 @@
+{
+  "source": {
+    "bid": "XAUUSD_1 Min_Bid_2014.01.14_2026.07.17.csv",
+    "ask": "XAUUSD_1 Min_Ask_2014.01.14_2026.07.17.csv"
+  },
+  "pair": "XAUUSD",
+  "price_side": "mid",
+  "status": "imported",
+  "m1_rows_read": 8880238,
+  "m1_rows_stored": 4427203,
+  "closure_bars_dropped": 25827,
+  "unpaired_minutes_dropped": 5,
+  "start": "2014-01-14 00:00:00",
+  "end": "2026-07-17 00:00:00",
+  "sha256": {
+    "bid": "1206794a502feb482b1f204f6b15f860fa28a21bb67a19d29454d1979cbf878d",
+    "ask": "924463799ad61faeda17751f4c3790be55ad8a248c6a3eb4ae86fe6c619fd0fb"
+  },
+  "timeframes": {
+    "M1": {
+      "rows": 4427203,
+      "start": "2014-01-14 00:00:00",
+      "end": "2026-07-17 00:00:00",
+      "derived_from": null,
+      "resample_rule": null,
+      "incomplete_tail_bars_dropped": 0
+    },
+    "M5": {
+      "rows": 885937,
+      "start": "2014-01-14 00:00:00",
+      "end": "2026-07-16 23:55:00",
+      "derived_from": "M1",
+      "resample_rule": "5min",
+      "incomplete_tail_bars_dropped": 1
+    },
+    "M15": {
+      "rows": 295353,
+      "start": "2014-01-14 00:00:00",
+      "end": "2026-07-16 23:45:00",
+      "derived_from": "M1",
+      "resample_rule": "15min",
+      "incomplete_tail_bars_dropped": 1
+    },
+    "M30": {
+      "rows": 147707,
+      "start": "2014-01-14 00:00:00",
+      "end": "2026-07-16 23:30:00",
+      "derived_from": "M1",
+      "resample_rule": "30min",
+      "incomplete_tail_bars_dropped": 1
+    },
+    "H1": {
+      "rows": 73886,
+      "start": "2014-01-14 00:00:00",
+      "end": "2026-07-16 23:00:00",
+      "derived_from": "M1",
+      "resample_rule": "1h",
+      "incomplete_tail_bars_dropped": 1
+    },
+    "H4": {
+      "rows": 19998,
+      "start": "2014-01-14 00:00:00",
+      "end": "2026-07-16 20:00:00",
+      "derived_from": "M1",
+      "resample_rule": "4h",
+      "incomplete_tail_bars_dropped": 1
+    },
+    "D1": {
+      "rows": 3888,
+      "start": "2014-01-14 00:00:00",
+      "end": "2026-07-16 00:00:00",
+      "derived_from": "M1",
+      "resample_rule": "1D",
+      "incomplete_tail_bars_dropped": 1
+    },
+    "W1": {
+      "rows": 652,
+      "start": "2014-01-12 00:00:00",
+      "end": "2026-07-05 00:00:00",
+      "derived_from": "M1",
+      "resample_rule": "7D",
+      "incomplete_tail_bars_dropped": 1
+    }
+  },
+  "spread_points": {
+    "median": 0.327,
+    "mean": 0.37386,
+    "p95": 0.694,
+    "max": 14.74,
+    "negative_minutes": 0
+  },
+  "m1_gaps": {
+    "total": 4936,
+    "thin_ticks_under_10min": 1680,
+    "daily_break_55_to_70min": 2479,
+    "weekend_or_holiday_over_12h": 662,
+    "other": 115,
+    "largest": "3 days 04:31:00"
+  },
+  "errors": [],
+  "warnings": [
+    "19 Fridays close early (holiday half-days, e.g. 2014-07-04, 2014-11-28, 2015-07-03, 2015-11-27) \u2014 expected",
+    "H4: non-weekend gap: 2014-12-24 16:00:00 -> 2014-12-25 20:00:00",
+    "H4: non-weekend gap: 2014-12-31 20:00:00 -> 2015-01-01 20:00:00",
+    "H4: non-weekend gap: 2018-12-24 16:00:00 -> 2018-12-25 20:00:00",
+    "H4: non-weekend gap: 2018-12-31 20:00:00 -> 2019-01-01 20:00:00",
+    "H4: non-weekend gap: 2019-12-24 16:00:00 -> 2019-12-25 20:00:00",
+    "H4: non-weekend gap: 2019-12-31 20:00:00 -> 2020-01-01 20:00:00",
+    "H4: non-weekend gap: 2024-12-24 16:00:00 -> 2024-12-25 20:00:00",
+    "H4: non-weekend gap: 2024-12-31 20:00:00 -> 2025-01-01 20:00:00",
+    "H4: non-weekend gap: 2025-12-24 16:00:00 -> 2025-12-25 20:00:00",
+    "H4: non-weekend gap: 2025-12-31 20:00:00 -> 2026-01-01 20:00:00"
+  ],
+  "provider": "dukascopy",
+  "clock": "UTC (verified by session-boundary check; store broker time is Etc/UTC)",
+  "volume_units": "dukascopy native float in real_volume; tick_volume is 0 (not available)",
+  "imported_at": "2026-08-01T20:01:33.376749"
+}

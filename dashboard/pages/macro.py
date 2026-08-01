@@ -8,8 +8,23 @@ computes nothing. Three things it is for:
      it became public. That gap is the look-ahead the engine protects against,
      and it is invisible in a normal calendar view, so it gets its own column
      and its own summary card.
-  3. Coverage: which years and scopes are actually populated, so a strategy is
-     never quietly backtested across a span where macro context is missing.
+  3. Coverage: which years, scopes AND KINDS are actually populated, so a
+     strategy is never quietly backtested across a span where macro context is
+     missing. Coverage is broken out per kind because a scope is no longer one
+     thing: since the COT expansion, GBP and EUR carry both calendar releases
+     and positioning reports, and a single blended count per scope would hide
+     that one of the two starts later or stops earlier.
+  4. COT positioning as CHANGE, not level — a Commitments of Traders report is
+     read as "what did traders do this week", and the store only holds levels,
+     so the week-over-week change is computed (in dashboard/common.py). Those
+     rows carry no actual/forecast/previous, so they are blank in the calendar
+     table below and would otherwise be invisible.
+
+     Presented as one comparison card across every scope, plus the full weekly
+     history only for scopes the filter has actually narrowed to. With seven
+     COT scopes, rendering every history unconditionally buries the page in
+     ~180 rows of dense tables and makes the cross-scope read — long gold while
+     short the dollar — impossible to see at all.
 
 Uses mode="display" (full range) — correct here and ONLY here, because nothing
 on this page feeds a backtest.
@@ -20,9 +35,15 @@ from nicegui import ui
 
 from btlab.macro.loader import broker_timezone, MacroStoreMissing
 from dashboard import layout, theme
-from dashboard.common import macro_df
+from dashboard.common import cot_df, macro_df
 
 PAGE_ROWS = 250
+COT_ROWS = 26  # ~six months of weekly reports
+# Above this many COT scopes in view, show only the comparison card and let the
+# scope filter ask for a history. Seven full histories is ~180 rows of table.
+COT_DETAIL_MAX = 2
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
 def _fmt_value(v) -> str:
@@ -61,23 +82,32 @@ def macro_page() -> None:
 
         lag = df["release_time"] - df["event_time"]
         delayed = df[lag > pd.Timedelta(0)]
+        positioning = df[df["kind"] == "cot"]
 
         theme.hero([
             ("EVENTS", f"{len(df):,}", "", f"{df['scope'].nunique()} SCOPES · "
                                           f"{df['source'].nunique()} SOURCES"),
             ("SPAN", f"{df['event_time'].min():%Y}–{df['event_time'].max():%Y}", "",
              f"{df['event_time'].min():%d %b %Y} → {df['event_time'].max():%d %b %Y}"),
+            # positioning gets its own tile because it is the kind you cannot
+            # read off the calendar table below — those rows have no actual,
+            # forecast or previous, so they look empty there
+            ("POSITIONING", f"{len(positioning):,}", "",
+             f"{positioning['scope'].nunique()} COT SCOPES · WEEKLY"),
             ("DELAYED", f"{len(delayed):,}", "",
              f"MAX LAG {lag.max().days}D · RELEASED AFTER THE FACT"),
         ])
 
-        state = {"scope": [], "impact": [], "source": [], "year": []}
+        state = {"scope": [], "kind": [], "impact": [], "source": [], "year": [],
+                 "month": None, "limit": PAGE_ROWS}
 
         @ui.refreshable
         def render() -> None:
             view = df
             if state["scope"]:
                 view = view[view["scope"].isin(state["scope"])]
+            if state["kind"]:
+                view = view[view["kind"].isin(state["kind"])]
             if state["impact"]:
                 view = view[view["impact"].isin(state["impact"])]
             if state["source"]:
@@ -85,22 +115,44 @@ def macro_page() -> None:
             if state["year"]:
                 view = view[view["event_time"].dt.year.isin(state["year"])]
 
+            # month tabs come BEFORE the month filter is applied, so an empty
+            # month is visibly empty rather than missing
+            _render_months(view, state["month"], on_month)
+            if state["month"] is not None:
+                view = view[view["event_time"].dt.month == state["month"]]
+
             if view.empty:
                 theme.empty_state("No macro events match this filter. Clear filters to see everything.")
                 return
 
             _render_coverage(view)
-            _render_table(view)
+            _render_cot(view)
+            _render_table(view, state["limit"], _period_label(state), on_more)
 
         def on_change(key: str):
             def handler(e) -> None:
                 state[key] = e.value or []
+                state["limit"] = PAGE_ROWS
                 render.refresh()
             return handler
+
+        def on_month(month: int | None) -> None:
+            state["month"] = month
+            state["limit"] = PAGE_ROWS
+            render.refresh()
+
+        def on_more() -> None:
+            state["limit"] += PAGE_ROWS
+            render.refresh()
 
         with ui.row().classes("gap-3 w-full items-end"):
             ui.select(sorted(df["scope"].dropna().unique()), label="Scope", multiple=True,
                       clearable=True, on_change=on_change("scope")).classes("min-w-[150px]")
+            # Kind is the dimension a strategy declares via `macro_kinds`, and
+            # since the COT expansion a scope alone no longer identifies what
+            # you are looking at — GBP and EUR hold calendar AND positioning.
+            ui.select(sorted(df["kind"].dropna().unique()), label="Kind", multiple=True,
+                      clearable=True, on_change=on_change("kind")).classes("min-w-[150px]")
             ui.select(sorted(df["impact"].dropna().unique()), label="Impact", multiple=True,
                       clearable=True, on_change=on_change("impact")).classes("min-w-[150px]")
             ui.select(sorted(df["source"].unique()), label="Source", multiple=True,
@@ -112,32 +164,236 @@ def macro_page() -> None:
         render()
 
 
+def _period_label(state: dict) -> str:
+    """The span the events table is actually showing, for its header."""
+    years = sorted(state["year"])
+    if not years:
+        span = "ALL YEARS"
+    elif len(years) == 1:
+        span = str(years[0])
+    elif years[-1] - years[0] == len(years) - 1:
+        span = f"{years[0]}–{years[-1]}"          # contiguous: a real range
+    else:
+        span = f"{len(years)} YEARS"              # gaps: don't imply a range
+    month = state["month"]
+    return span if month is None else f"{MONTHS[month - 1].upper()} · {span}"
+
+
+def _render_months(view: pd.DataFrame, current: int | None, on_select) -> None:
+    """Month tabs. Without them the table's newest-first cut only ever reaches
+    back a few weeks, so a filtered year shows December and nothing else."""
+    counts = view["event_time"].dt.month.value_counts()
+    items: list[tuple[str, object, bool]] = [("All", None, True)]
+    items += [(name, m, counts.get(m, 0) > 0) for m, name in enumerate(MONTHS, start=1)]
+    theme.tab_strip(items, current, on_select)
+
+
 def _render_coverage(view: pd.DataFrame) -> None:
-    """Events per year per scope — where macro context actually exists."""
+    """Events per year per scope AND KIND — where macro context actually exists.
+
+    Indexed on (scope, kind) rather than scope alone: a scope can now carry both
+    calendar and positioning rows, and those two have completely different
+    shapes — ~1,000 calendar events a year against exactly 52 weekly COT
+    reports. Blended into one row per scope, a kind that stops in 2022 is
+    invisible behind the one that continues, which is precisely the "quietly
+    backtested across a span where macro context is missing" failure this card
+    exists to prevent.
+    """
     pivot = (
         view.assign(year=view["event_time"].dt.year)
-        .pivot_table(index="scope", columns="year", values="key", aggfunc="count")
+        .pivot_table(index=["scope", "kind"], columns="year", values="key", aggfunc="count")
         .fillna(0)
         .astype(int)
     )
     years = list(pivot.columns)
-    header = "<tr><th>SCOPE</th>" + "".join(
-        f'<th class="num">{y}</th>' for y in years) + '<th class="num">TOTAL</th></tr>'
+    header = ("<tr><th>SCOPE</th><th>KIND</th>" + "".join(
+        f'<th class="num">{y}</th>' for y in years) + '<th class="num">TOTAL</th></tr>')
 
     rows = []
-    for scope, row in pivot.iterrows():
+    previous_scope = None
+    for (scope, kind), row in pivot.iterrows():
+        # a scope carrying two kinds is written once and then left blank, so the
+        # eye reads the pair as one instrument rather than two unrelated rows
+        label = "" if scope == previous_scope else theme.esc(scope)
+        previous_scope = scope
         cells = "".join(f'<td class="num">{v or "—"}</td>' for v in row)
-        rows.append(f"<tr><td>{theme.esc(scope)}</td>{cells}"
+        rows.append(f"<tr><td>{label}</td><td>{theme.esc(kind)}</td>{cells}"
                     f'<td class="num">{int(row.sum()):,}</td></tr>')
 
-    with theme.card("COVERAGE", right=f"{len(view):,} EVENTS"):
+    kinds = view["kind"].nunique()
+    right = f"{len(view):,} EVENTS · {view['scope'].nunique()} SCOPES · {kinds} KIND"
+    with theme.card("COVERAGE", right=right + ("S" if kinds != 1 else "")):
         ui.html(f'<table class="pt-table"><thead>{header}</thead>'
                 f'<tbody>{"".join(rows)}</tbody></table>')
 
 
-def _render_table(view: pd.DataFrame) -> None:
+def _pos(v) -> str:
+    """A position level: whole contracts, never fractional. Unsigned when
+    positive, typographic minus when negative — the commercial side is normally
+    net short, and the sign must read the same as it does in the Δ columns."""
+    if v is None or pd.isna(v):
+        return "—"
+    return (theme.MINUS if v < 0 else "") + f"{abs(v):,.0f}"
+
+
+def _delta(v) -> str:
+    """Week-over-week change. Always carries a sign, so the colour is a second
+    encoding rather than the only one."""
+    if v is None or pd.isna(v):
+        return "—"
+    if v == 0:
+        return "0"
+    return theme.signed_span(v, "money")
+
+
+def _render_cot(view: pd.DataFrame) -> None:
+    """COT positioning, expressed as CHANGE.
+
+    The deltas come from `cot_df()`, which computes them over the whole series
+    before any filter — so the first row of a filtered window still shows the
+    true change from the week before, which is not in view.
+
+    One comparison card across every scope in view, then the full weekly history
+    only once the filter has narrowed to COT_DETAIL_MAX scopes or fewer."""
+    cot = cot_df()
+    if cot.empty:
+        return
+    rows = cot[cot.index.isin(view.index)]
+    if rows.empty:
+        return
+
+    groups = {scope: g.sort_values("event_time", ascending=False)
+              for scope, g in rows.groupby("scope")}
+    _render_cot_summary(groups)
+    if len(groups) <= COT_DETAIL_MAX:
+        for scope, g in groups.items():
+            _render_cot_card(scope, g)
+
+
+def _render_cot_summary(groups: dict[str, pd.DataFrame]) -> None:
+    """Latest positioning across every COT scope, one row each.
+
+    The point of this card is the CROSS-SCOPE read that per-scope tables cannot
+    give: speculators long gold while short the dollar is one glance here and
+    seven scrolls otherwise. `AS OF` is per row because the scopes need not
+    share a latest report — a scope whose history ends early would otherwise be
+    silently compared against a current one.
+    """
+    header = ('<tr><th>SCOPE</th><th>CONTRACT</th><th>AS OF</th>'
+              '<th class="num">NC NET</th><th class="num">Δ WK</th>'
+              '<th class="num">COMM NET</th><th class="num">Δ WK</th>'
+              '<th class="num">OPEN INT</th><th class="num">Δ WK</th>'
+              '<th class="num">NC NET / OI</th></tr>')
+
+    body = []
+    for scope, g in groups.items():
+        r = g.iloc[0]
+        oi = r["open_interest"]
+        share = (r["noncomm_net"] / oi
+                 if pd.notna(oi) and oi and pd.notna(r["noncomm_net"]) else None)
+        body.append(
+            "<tr>"
+            f'<td>{theme.esc(scope)}</td>'
+            f'<td>{theme.esc(r["key"])}</td>'
+            f'<td>{r["event_time"]:%Y-%m-%d}</td>'
+            f'<td class="num">{_pos(r["noncomm_net"])}</td>'
+            f'<td class="num">{_delta(r["d_noncomm_net"])}</td>'
+            f'<td class="num">{_pos(r["comm_net"])}</td>'
+            f'<td class="num">{_delta(r["d_comm_net"])}</td>'
+            f'<td class="num">{_pos(oi)}</td>'
+            f'<td class="num">{_delta(r["d_open_interest"])}</td>'
+            f'<td class="num">'
+            f'{"—" if share is None else theme.esc(theme.signed(share, "pct"))}</td>'
+            "</tr>"
+        )
+
+    weeks = max(len(g) for g in groups.values())
+    with theme.card("COT · LATEST POSITIONING BY SCOPE",
+                    right=f"{len(groups)} SCOPES · {weeks:,} REPORTS DEEP"):
+        ui.html(f'<table class="pt-table"><thead>{header}</thead>'
+                f'<tbody>{"".join(body)}</tbody></table>')
+        note = ("NC is noncommercial (speculators); commercial is the hedged/industry "
+                "side, and the two are close to mirror images by construction. The "
+                "CONTRACT column is the CFTC's own market name at that report — it "
+                "changes where a contract was renamed mid-history, which is why a "
+                "scope may list more than one name across its span while remaining "
+                "one continuous series.")
+        if len(groups) > COT_DETAIL_MAX:
+            note += (f" Filter to {COT_DETAIL_MAX} scope(s) or fewer to see the "
+                     "full weekly history for each.")
+        ui.label(note).classes("pt-prose")
+
+
+def _render_cot_card(scope: str, g: pd.DataFrame) -> None:
+    shown = g.head(COT_ROWS)
+    latest = g.iloc[0]
+    oi = latest["open_interest"]
+    share = (latest["noncomm_net"] / oi
+             if pd.notna(oi) and oi and pd.notna(latest["noncomm_net"]) else None)
+
+    right = f'{theme.esc(latest["key"])} · NEWEST {len(shown):,} OF {len(g):,}'
+    with theme.card(f"COT · {scope} · CHANGE IN TRADER POSITIONS", right=right):
+        ui.html(theme.stats_row([
+            ("Report", theme.esc(f'{latest["event_time"]:%d %b %Y}')),
+            ("Released", theme.esc(f'{latest["release_time"]:%d %b %Y %H:%M}')),
+            ("Noncomm net", theme.esc(_pos(latest["noncomm_net"]))),
+            ("Noncomm Δ wk", _delta(latest["d_noncomm_net"])),
+            ("Comm net", theme.esc(_pos(latest["comm_net"]))),
+            ("Comm Δ wk", _delta(latest["d_comm_net"])),
+            ("Open interest", theme.esc(_pos(oi))),
+            ("OI Δ wk", _delta(latest["d_open_interest"])),
+            ("Noncomm net / OI", "—" if share is None else theme.esc(theme.signed(share, "pct"))),
+        ]))
+
+        header = ('<tr><th>REPORT</th><th>RELEASED</th>'
+                  '<th class="num">NC LONG</th><th class="num">Δ</th>'
+                  '<th class="num">NC SHORT</th><th class="num">Δ</th>'
+                  '<th class="num">NC NET</th><th class="num">Δ</th>'
+                  '<th class="num">COMM NET</th><th class="num">Δ</th>'
+                  '<th class="num">OPEN INT</th><th class="num">Δ</th></tr>')
+
+        gapped = False
+        body = []
+        for _, r in shown.iterrows():
+            # a 6- or 8-day step is just a holiday shift; more than that means a
+            # report is missing and this "weekly" change really spans two weeks
+            gap = pd.notna(r["step_days"]) and r["step_days"] > 8
+            gapped = gapped or gap
+            body.append(
+                "<tr>"
+                f'<td>{r["event_time"]:%Y-%m-%d}{"*" if gap else ""}</td>'
+                f'<td>{r["release_time"]:%Y-%m-%d %H:%M}</td>'
+                f'<td class="num">{_pos(r["noncomm_long"])}</td>'
+                f'<td class="num">{_delta(r["d_noncomm_long"])}</td>'
+                f'<td class="num">{_pos(r["noncomm_short"])}</td>'
+                f'<td class="num">{_delta(r["d_noncomm_short"])}</td>'
+                f'<td class="num">{_pos(r["noncomm_net"])}</td>'
+                f'<td class="num">{_delta(r["d_noncomm_net"])}</td>'
+                f'<td class="num">{_pos(r["comm_net"])}</td>'
+                f'<td class="num">{_delta(r["d_comm_net"])}</td>'
+                f'<td class="num">{_pos(r["open_interest"])}</td>'
+                f'<td class="num">{_delta(r["d_open_interest"])}</td>'
+                "</tr>"
+            )
+
+        ui.html(f'<table class="pt-table"><thead>{header}</thead>'
+                f'<tbody>{"".join(body)}</tbody></table>')
+
+        note = ("Δ is the change from the previous report, computed from the stored "
+                "levels — green is more contracts, red is fewer, not profit. NC is "
+                "noncommercial (speculators); commercial is the hedged/industry side, "
+                "and the two are close to mirror images by construction. Positioning "
+                "is only knowable at the RELEASED time, three days after the report "
+                "date — the engine reveals it then, never on the report date.")
+        if gapped:
+            note += (" A starred report date means the previous week's report is "
+                     "missing from the store, so that row's Δ spans more than a week.")
+        ui.label(note).classes("pt-prose")
+
+
+def _render_table(view: pd.DataFrame, limit: int, period: str, on_more) -> None:
     """Most recent events first — the release-lag column is the point."""
-    recent = view.sort_values("release_time", ascending=False).head(PAGE_ROWS)
+    recent = view.sort_values("release_time", ascending=False).head(limit)
 
     rows = []
     for _, r in recent.iterrows():
@@ -151,6 +407,7 @@ def _render_table(view: pd.DataFrame) -> None:
             f'<td>{r["release_time"]:%Y-%m-%d %H:%M}</td>'
             f'<td class="num">{_lag_cell(lag)}</td>'
             f'<td>{theme.esc(r["scope"])}</td>'
+            f'<td>{theme.esc(r["kind"])}</td>'
             f'<td>{theme.esc(r["country"])}</td>'
             f'<td>{impact_cell}</td>'
             f'<td>{theme.esc(r["key"])}</td>'
@@ -160,15 +417,21 @@ def _render_table(view: pd.DataFrame) -> None:
             "</tr>"
         )
 
+    # KIND earns a column because a scope is no longer one thing: GBP and EUR
+    # carry both calendar releases and COT reports, and a positioning row is
+    # otherwise identifiable only by its blank actual/forecast/previous.
     header = ('<tr><th>EVENT TIME</th><th>RELEASED</th><th class="num">LAG</th>'
-              "<th>SCOPE</th><th>CC</th><th>IMPACT</th><th>EVENT</th>"
+              "<th>SCOPE</th><th>KIND</th><th>CC</th><th>IMPACT</th><th>EVENT</th>"
               '<th class="num">ACTUAL</th><th class="num">FORECAST</th>'
               '<th class="num">PREVIOUS</th></tr>')
 
     right = f"NEWEST {len(recent):,} OF {len(view):,}"
-    with theme.card("EVENTS · BROKER TIME", right=right):
+    with theme.card(f"EVENTS · BROKER TIME · {period}", right=right):
         ui.html(f'<table class="pt-table"><thead>{header}</thead>'
                 f'<tbody>{"".join(rows)}</tbody></table>')
+        if len(recent) < len(view):
+            older = min(PAGE_ROWS, len(view) - len(recent))
+            theme.mono_button(f"Load {older:,} older", on_more)
         ui.label(
             "Event time is what the figure refers to; released is when it became "
             "public. A positive lag is exactly the window where look-ahead bias "

@@ -1,0 +1,452 @@
+# Backtest Lab — Project Context
+
+**Last updated: 2026-08-01**
+
+The living record of this project: what was decided, what exists, and what is
+next. Copy this whole file into the Claude chat project to re-sync it.
+Change history lives in `context/logbook/`.
+
+---
+
+## Part 1 — What we decided during planning
+
+### Scope
+
+A local, headless backtesting lab for MT5/Exness strategies. Forex-focused,
+starting with gold (XAUUSDm) and intended to extend to GBPJPY and GBPUSD.
+Roughly 5–6 nuanced (SMC/ICT-style) strategies planned, tested across
+timeframes. Everything in-house and free: no paid data, no MT5 dependency for
+results.
+
+### The core architectural decision
+
+The system is **strictly separated modules**, not one blob:
+
+- **Data layer** — imports Exness MT5 CSVs, validates them (timestamp
+  continuity, no duplicates, no bad prices), quarantines bad files, and exposes
+  one canonical format. Strategies never touch raw CSVs.
+- **Macro layer** *(added since planning — see Part 3)* — the same shape as the
+  data layer, for economic-calendar and positioning data.
+- **Engine** — consumes candles, emits fills. It owns fills, costs, and position
+  tracking so strategies stay portable between backtest and live.
+- **Dashboard** — read-only. It only displays results the engine has already
+  written to disk; it never computes results or triggers runs.
+
+This separation is what makes batch runs, isolated testing, and safe iteration
+possible.
+
+### Data segregation
+
+Four data roles, defined by config and by date in one place, with the engine
+physically unable to read the wrong split during a training run:
+
+- **Training / in-sample** — where strategies are developed and tuned.
+- **Validation / out-of-sample** — the one-shot test. If a strategy fails here,
+  it is dead; you do not re-tune, because tuning on this data contaminates it.
+- **Holdout** — untouched until the very end, ideally the most recent year.
+- **Fixture set** — a tiny hand-checked slice with every FVG/zone manually
+  marked, used to verify the indicator code detects what it should.
+
+### The central risk: "nuanced, not 100% mechanical" strategies
+
+A backtest can only test rules. Any discretionary component ("valid" FVG,
+"strong" zone) means you are testing an approximation of the strategy, not the
+strategy itself. The consequences:
+
+- **The definitions doc must contain mathematical, code-ready definitions**, not
+  a glossary. Every concept gets one exact, parameterized, *serializable*
+  definition shared across all strategies. If a concept can't be written as
+  code-ready logic, any strategy relying on it gets shelved.
+- **Expect several strategies to fail**, and treat that as success. Kill
+  strategies rather than tweak definitions until they pass — with concepts this
+  flexible, a passing parameter set can always be found.
+- The indicator/term library is implemented **once** from the definitions doc
+  and imported everywhere, or the "unify key terms" goal dies on arrival.
+
+### Overfitting defenses
+
+In-sample/out-of-sample split, with the out-of-sample run used exactly once.
+Optionally walk-forward testing. Count parameters — every threshold is a knob,
+and many knobs fitted to a few years of data means nothing. A parameter registry
+makes the knob count visible and auditable.
+
+### Statistics bar (the acceptance criteria)
+
+Minimum ~100 trades per strategy per pair. Profit factor above ~1.3 *after
+costs*. Max drawdown you'd psychologically tolerate live. Strip the best 3
+trades and confirm the strategy survives. Run each pair separately so a strategy
+that only works on one instrument is exposed. These live in a **kill-criteria
+doc written before testing**.
+
+### Costs (where retail strategies die)
+
+Spread (session-dependent, not flat — XAUUSD especially widens around news and
+rollover), commission, swap on held positions, and slippage. Never default to
+zero. Fills happen at bid/ask, not mid; a signal on a closed candle executes on
+the next candle at worst; when a candle hits both SL and TP, assume worst case
+(SL first).
+
+### Execution model
+
+Backtest → demo/paper forward test → small live → full size. Strategy code takes
+"candles in, signals out" agnostic of source, so the same code runs in backtest
+and live.
+
+### The trade inspector requirement
+
+Plotting "the zone that triggered this trade" means the engine must record *why*
+it entered — which zone/FVG, at what coordinates — not just when. This is in the
+strategy interface contract from day one, and it's why every concept must be
+serializable, not just detectable.
+
+### Deferred to v2
+
+Parameter optimization and live trading. **The economic calendar / news filter
+is no longer deferred — it was built (Part 3).** CPI-forecast strategies remain
+constrained by historical consensus data, which is fragile and not free.
+
+---
+
+## Part 2 — Dashboard design direction ("Paper Terminal")
+
+A vintage-financial-terminal look: warm cream paper, deep forest-green ink,
+dot-matrix hero numerals, dense monospace data, hairline-bordered cards. Two
+deliberate departures from the reference: an **honesty clause** (no celebratory
+styling; losing strategies render as legibly as winners) and a rule that
+status/pipeline displays are shown only when backed by real state, never faked.
+Tokens are centralized in `dashboard/theme.py` and charts are themed from one
+shared plotly template, so the restyle stays consistent and reversible.
+Components reference tokens, never raw hex. Full spec: `docs/design-doc.md`.
+
+---
+
+## Part 3 — The macro layer (built since the last sync)
+
+The economic calendar was planned as v2 and has been **built**, deliberately as
+a mirror of the data layer rather than as a bolt-on:
+
+```
+data/macro/raw/*.tsv  ->  btlab/macro/importer.py (+ providers/)
+                      ->  data/macro/events.parquet   (one canonical store)
+                      ->  btlab/macro/loader.py       (split-aware)
+                      ->  btlab/engine/macro_feed.py  (release-time gate)
+```
+
+**Providers run at import time only.** A backtest reads a frozen parquet and
+never touches the network. Two providers exist: `mt5_calendar` (offline TSV
+parse) and `cftc_cot` (CFTC Commitments of Traders, network).
+
+**The key idea: two timestamps.** Every record carries `event_ts_utc` (what it
+refers to) and `release_ts_utc` (when it became public). The gap between them is
+exactly where look-ahead bias lives. Consequences baked into the code:
+
+- The split filter is on **release time, not event time**. A split boundary is a
+  *knowledge* boundary — a COT report dated inside the training window but
+  published after it is correctly withheld from training.
+- `MacroFeed.released(i)` returns only events released **strictly before** the
+  current candle's close (strict, because the engine fills at the next candle's
+  open, whose timestamp equals that close).
+- `MacroFeed.upcoming()` may see the *schedule* ahead — genuinely public — but
+  **masks `actual` to NaN**. Without that, "avoid trading into NFP" silently
+  becomes "trade on NFP before it prints".
+
+**One timezone bridge.** Candles are tz-naive broker time; macro is tz-aware
+UTC; `btlab/macro/loader.py` is the only place they meet. `broker_timezone` in
+`config/macro.yaml` is `Etc/UTC` — *verified, not assumed*: the D1 store has a
+Sunday bar most weeks (only possible at UTC+0), and `python -m btlab.macro.verify`
+puts 1395/1397 US releases on their exact expected New York wall-clock time
+across every DST boundary. If this value is ever wrong, nothing raises — every
+event just lands on the wrong candle.
+
+**Strategies opt in by declaring their universe**, exactly like `timeframes`:
+
+```python
+class MyStrategy(Strategy):
+    timeframes = ["H1"]
+    uses_macro = True
+    macro_scopes = ["USD"]      # narrow these — an over-broad universe is both
+    macro_impacts = ["high"]    # slow and dishonest about what you depend on
+
+    def on_bar(self, ctx):
+        if len(ctx.macro_ahead(pd.Timedelta(hours=4))):
+            return None                       # don't open into a scheduled release
+        last = ctx.macro(scope="USD", n=1)    # already-published figures only
+```
+
+`ctx.macro()` on a strategy that didn't set `uses_macro` **raises** rather than
+returning an empty frame — a silent empty would make a broken strategy merely
+look unprofitable. The runner records the declared universe plus the macro
+store's sha256 as `macro_spec` on the run row, so a macro-aware run stays
+reproducible.
+
+**CFTC contracts are matched exactly, never by substring.** Substring matching
+catches "MICRO GOLD" under "GOLD" and the ICE contract under NYMEX WTI; those
+collide on the dedup key and silently overwrite each other. A renamed contract
+therefore lists all its historical names (NYMEX light sweet crude → WTI-PHYSICAL,
+Feb 2022) — otherwise the series just stops.
+
+---
+
+## Part 4 — The Multifactor Machine (the frame this repo is building toward)
+
+The reference model is Grinold & Kahn, *Active Portfolio Management* — "active
+management = forecasting the market's errors." This is the map to locate any new
+request on, and it is not to be quietly re-planned.
+
+```
+DATA + SIGNALS ─┬─> ALPHA FORECASTS ─┬─> PORTFOLIO    ─> IMPLEMENTATION ─> PERFORMANCE
+   (define the  │      (α = vol ×    │   CONSTRUCTION     + TRADING         ANALYSIS
+    universe)   └─> RISK MODEL ──────┘  (max return −    (subtract as      (skill vs luck)
+                                         risk − cost)     little as             │
+                                                          possible)             │
+        └────────────── factors decay → the research loop never ends ───────────┘
+```
+
+| Stage | In this repo | Status |
+|---|---|---|
+| **Data + signals** | `btlab/data/`, `btlab/macro/`, `btlab/concepts/` | data + macro **built**; concepts **blocked** on `docs/definitions.md` |
+| **Alpha forecasts** | `strategies/<name>/` | **partial** — binary entry signals, not scored/vol-scaled alphas. No `α = volatility × skill × score` layer |
+| **Risk model** | — | **not built**. Risk today is per-trade only (mandatory stop). No factor exposures, no covariance |
+| **Portfolio construction** | `btlab/engine/broker.py` | **not built**. One position, one pair, fixed size. No sizing optimizer, no allocation |
+| **Implementation + trading** | `btlab/engine/costs.py`, `broker.py` | **the most developed stage** — session-aware spreads, commission, swap, always-adverse slippage, worst-case fills |
+| **Performance analysis** | `btlab/engine/metrics.py`, `results/`, `dashboard/` | **partial** — PF, win rate, RR, drawdown, `pf_strip_best3`. No information ratio, no significance testing |
+| **The feedback loop** | `config/splits.yaml`, `docs/kill_criteria.md` | **partial** — split discipline enforced in code; kill criteria still an empty doc |
+
+**Practical consequence:** this is currently a **single-asset signal-testing lab
+on a strong implementation model**, not yet a multifactor portfolio machine. The
+three genuinely missing stages are alpha scoring, the risk model, and portfolio
+construction — in that order.
+
+---
+
+## Part 5 — Current repository state (verified 2026-08-01)
+
+| Layer | Path | Status |
+|---|---|---|
+| Data | `btlab/data/` | ✅ two providers (MT5 `importer.py`, Dukascopy `dukascopy.py`) → canonical parquet, `resample.py` for M1→higher TFs, validation/quarantine, split-aware `loader.py` (the only data API) |
+| Macro | `btlab/macro/` | ✅ importer + 2 providers + canonical store + split-aware loader + `verify.py` |
+| Engine | `btlab/engine/` | ✅ event loop, multi-TF feed, macro feed, broker (fills/SL/TP/MAE/MFE), cash cost model, metrics, registry |
+| Results | `btlab/results/` | ✅ `runs.sqlite` (full metadata incl. `macro_spec`) + per-run trades/equity parquet; `runner.py` is the only writer |
+| Strategies | `strategies/` | ⚠️ only `ma_cross` (the engine self-test — not a trading idea) |
+| Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
+| Concepts | `btlab/concepts/` | 🚫 blocked — waiting on `docs/definitions.md` |
+
+**Tests:** ✅ **183 passed** (`python -m pytest tests -q`, ~21s). Was 127 two
+syncs ago; `test_resample.py` (13) and `test_dukascopy.py` (25) took it to 165,
+and the macro COT/perf/dashboard work added 18 more. Dashboard tests use
+`nicegui.testing.User`, which actually executes `dashboard/app.py` per test —
+real render/exception coverage, not an HTTP-200 check.
+
+**What exists right now:**
+
+- **Candles — `XAUUSD` (Dukascopy, mid):** ✅ imported 2026-08-01 from paired
+  bid+ask M1 exports. 2014-01-14 → 2026-07-17, all eight timeframes:
+
+  | TF | bars | | TF | bars |
+  |---|---|---|---|---|
+  | M1 | 4,427,203 | | H1 | 73,886 |
+  | M5 | 885,937 | | H4 | 19,998 |
+  | M15 | 295,353 | | D1 | 3,888 |
+  | M30 | 147,707 | | W1 | 652 |
+
+  Split populations: **H1 train 52,960 / validation 11,828**; D1 train 2,786 /
+  validation 622. Store is 177 MB.
+- **Candles — `XAUUSDm` (Exness, bid):** D1 only, 3,848 bars. **Keep it.** The
+  original plan was to drop it, but it is the only independent price feed in the
+  repo and it is what validated the Dukascopy import (see below). 172 KB, not
+  referenced by any run config.
+- **Cross-validation between the two feeds:** ask-side median offset vs Exness
+  was +0.359; after mid construction it is **+0.145** (the predicted
+  half-spread), correlation **0.999999895**, and the independently measured
+  spread median is 0.327. Three separate measurements agreeing. H1 rebuilt from
+  the stored M1 matches the stored H1 to 0.0000000000.
+- **Macro:** 136,875 events, 2014-01 → 2026-12.
+  `mt5_calendar` 132,283 (kind `calendar`) · `cftc_cot` 4,592 (kind `cot`).
+  - Calendar scopes: AUD CAD CHF EUR GBP JPY NZD USD.
+  - **COT scopes (expanded 2026-08-01): XAU · DXY · GBP · EUR · SPX · NDX · WTI**
+    — 656 weekly reports each, 2014-01-07 → 2026-07-28, no gaps in any year.
+    Was XAU + WTI only; the other 418 contracts in the CFTC file were being
+    downloaded and discarded because `cot_contracts` declared only two.
+  - Note the scopes overlap on purpose: `GBP` and `EUR` now hold BOTH calendar
+    releases and positioning. They are told apart by `kind`, which a strategy
+    declares via `macro_kinds` exactly as it declares scopes. CFTC FX contracts
+    are USD-quoted, so scope `GBP` + kind `cot` *is* GBPUSD positioning.
+    `DXY`/`SPX`/`NDX` are separate scopes, not folded into `USD`.
+- **Runs:** 2 sample `ma_cross` smoke runs in `results/`.
+- **Splits:** train < 2023-01-01 · validation 2023→2025 · holdout ≥ 2025-01-01
+  (holdout requires `--allow-holdout`).
+- **Costs:** XAUUSD's **spread is measured, not guessed** — `mode: measured`
+  charges each fill the spread its own bar recorded, × `scale: 0.56` calibrating
+  Dukascopy's quotes to Exness's (derived from 2,817 overlapping days against
+  Exness's own `<SPREAD>` column). XAUUSDm stays on session bands as a
+  reconciliation reference. **Commission, swap and slippage remain PLACEHOLDERS
+  on every pair** — they are published exact values in the MT5 symbol spec and
+  matter more than the spread did, since swap compounds on every overnight hold.
+- **Dashboard pages:** run browser, run detail, comparison, trade inspector, macro.
+  The macro page carries a cross-scope **COT positioning** card (one row per
+  scope, latest report each), per-scope weekly histories once the filter narrows
+  to ≤2 scopes, a `kind` filter and column, and coverage indexed on
+  (scope, kind) so a dual-kind scope like GBP shows both series separately.
+- **Version control:** ✅ git initialized — `7dfcc6c "Initial commit: backtest
+  lab with macro layer"`.
+
+**Open threads / not built:**
+
+- 📝 `docs/definitions.md` and `docs/kill_criteria.md` — still format spec only,
+  no content. Yours to write; both are gatekeepers.
+- 🔄 `dashboard_streamlit_backup/` still present (pre-NiceGUI version).
+- 💰 **Commission and swap are still fabricated on every pair** — and they are
+  published EXACT values in the MT5 symbol specification, not things needing a
+  model. Now the highest-value unfinished cost item: swap compounds on every
+  overnight hold, and a wrong sign on the short swap flips the economics of a
+  whole strategy direction. Spread is done (see above). Note **data source is not
+  execution venue**: the candles are Dukascopy, the fills would be Exness, and
+  `scale` is exactly the bridge between them.
+- ⚖️ Known accepted limitation: spread is one crossing charged at the **entry**
+  bar's spread, so a trade entered calm and stopped out in a news spike pays the
+  calm spread. Splitting entry/exit is more honest but rewrites every result.
+- 📅 Splits were set when only D1 existed. Worth revisiting whether 2014→2023
+  train / 2023→2025 validation is still right now that intraday data exists.
+- ⛔ Deliberately deferred (v2): parameter optimization, live trading, and the
+  three missing Multifactor Machine stages.
+
+**Scaling, measured 2026-08-01 (not estimated):**
+
+- Import of all 8 timeframes from the 287 MB M1 export: **16.3s**, 142 MB on
+  disk (M1 alone is 99 MB). Resampling is O(n) and a non-issue.
+- The constraint is the **backtest loop and memory**, not the import. A
+  multi-timeframe M1 `Feed` holds ~600 MB (284 MB M1 frame + ~249 MB of
+  precomputed visibility indices). Prefer H1/H4 for research; drop to M1 to
+  confirm.
+- Profiling found `Broker.closed_equity` was O(bars × trades) — it re-summed the
+  whole trade list every bar, 212M generator calls over 150k bars, 35% of
+  runtime. Now a running total. Invisible at D1; it made M1 impossible.
+- **The same defect was then found in `MacroFeed`** (fixed 2026-08-01, second
+  session). `released()` rebuilt a DataFrame per bar with `.take()`, and the
+  selection grows through a run, so it was O(bars × events): 5.7 ms/bar at
+  ~15k released events, i.e. ~5 hours over an M1 train split. `next_release()`
+  re-filtered the whole forward schedule per call, same shape. Both now answer
+  from a per-filter cached frame via an `.iloc` slice, mirroring how
+  `Feed.visible()` has always worked. Measured after: **M15 20 min → 5.0s, M5
+  61 min → 14.0s** (~250×), and unbounded `ctx.macro()` now costs the same as
+  `ctx.macro(n=1)` — proof the quadratic term is gone rather than reduced.
+- **The lesson worth generalising:** both bugs were written against D1, where
+  ~3,800 bars hid them completely, and both were exposed only by M1. Anything
+  read once per bar must be O(1) in the size of what it returns, not just in
+  how it finds it. Cost is set by the **entry** timeframe (`timeframes[0]`) —
+  a top-down strategy reading D1 bias but entering on M5 pays the M5 price.
+
+**Invariants that protect the whole thing:**
+
+1. **No peeking** — splits physically truncate; holdout needs an explicit flag.
+2. **Closed candles only** — `Feed.visible(tf, i)`.
+   2b. **Released macro only** — strict release-time gate; `upcoming()` masks `actual`.
+3. **Worst-case fills** — next candle's open; SL before TP.
+4. **Known-answer self-test** — `tests/test_selftest_ma_cross.py` asserts
+   hand-calculated numbers. If an engine change breaks it, *the engine is wrong*.
+5. **Costs never default to zero** — a pair missing from `config/costs.yaml` refuses to run.
+6. **Reproducibility** — every run row answers "which settings produced this?"
+7. **One timezone bridge** — `btlab/macro/loader.py`, nowhere else. (Dukascopy
+   stamps genuine UTC, which *coincides* with broker time, so that provider
+   converts nothing — but it verifies the coincidence on every import.)
+8. **Derived candles never invent data** — resampling may only aggregate: no
+   forward-fill, no partial final bar, and a grid anchored to a fixed epoch so a
+   longer re-import cannot renumber existing bars.
+9. **Price side is recorded, never assumed** — one-sided candles are refused
+   unless explicitly overridden, and `price_side` is stamped in every meta.
+
+---
+
+## Part 6 — What's next
+
+The critical path is still **yours, not the code's**.
+
+1. **Write `docs/definitions.md`** — the immediate focus, in a dedicated chat.
+   Mathematical, serializable definitions of FVG, supply/demand zones, structure
+   breaks. Gatekeeper for the concepts library and every real strategy. Part 7
+   is the how-to.
+2. **`docs/kill_criteria.md`** — to be written before any real strategy is
+   tested, not after.
+3. ~~Import lower-timeframe data~~ ✅ **done 2026-08-01.** Intraday data is no
+   longer the blocker for concept work — `docs/definitions.md` is.
+4. **Commit the working tree** — the dashboard/COT files from 2026-07-31 plus
+   the whole Dukascopy provider. Note `.gitignore` was updated first: the raw M1
+   exports (273.8 MB each) and `M1.parquet` (124.8 MB) exceed GitHub's 100 MB
+   per-file limit and are now excluded; H1-and-up stay tracked.
+5. **Remove `dashboard_streamlit_backup/`** once NiceGUI is confirmed good.
+
+After definitions: first real strategy end to end, following the definitions doc
+exactly, killed rather than tuned if it fails validation.
+
+---
+
+## Part 7 — How to write the definitions doc
+
+Whether SMC concepts can be written as mechanical, code-ready rules determines
+whether strategies 1–6 are even possible.
+
+### The source matters: these are someone else's described strategies
+
+The 5–6 strategies come from someone else's description, mechanized using your
+own trading experience to fill the gaps. That produces a *third thing* — not the
+author's strategy, not your trading, but your interpretation of the description.
+Legitimate, but the ambiguous gaps are exactly where the supposed edge lives,
+and it's tempting to fill them with whatever backtests well. Two guardrails:
+
+- **Mark the fixture set blind.** Commit to each interpretation *before* seeing
+  any results, working from the description rather than from what would have
+  been profitable. Re-marking until numbers improve is overfitting the
+  definition itself — worse than overfitting parameters, because it's invisible.
+- **Keep an interpretation log** next to the definitions doc. Every time the
+  description is ambiguous and a reading is chosen (e.g. "'strong displacement'
+  → body > 1.5× prior-N-candle average range"), record the choice and its
+  alternatives. If a strategy fails validation, this separates "the idea doesn't
+  work" from "one ambiguous interpretation was wrong". Two failed interpretation
+  calls is informative; fifteen tells you almost nothing.
+
+Your trading experience is an asset **as a validator** — sanity-checking whether
+a mechanized rule produces obviously stupid entries — never as a runtime input.
+Discretion checks the machine; it does not live inside it. Go in prepared to
+shelve an entire framework after carefully mechanizing it. A clean "this doesn't
+survive costs" is a real, valuable result.
+
+### What each definition must contain
+
+Definitions are not a glossary. Every concept is an **object with a full
+lifecycle**, not a birth event:
+
+1. **Formation** — the exact detection rule.
+2. **Validity** — when it becomes valid to act on.
+3. **Invalidation / consumption** — when it dies (price trades through it, or it
+   expires after N candles). The most commonly forgotten part.
+4. **Coordinates for serialization** — exact price levels and birth/death
+   indices, so the trade inspector can plot *why* a trade happened. If it can't
+   be serialized, it can't be recorded, and the inspector breaks.
+
+(The format spec in `docs/definitions.md` states this as five parts: Detection,
+Boundaries, States & transitions, Parameters, Dies when.)
+
+### Rules for the whole doc
+
+- **Timeframe is part of the definition.** An FVG on D1 is a different object
+  than one on M15. Name the timeframe each definition lives on.
+- **Tie-breakers and precedence, decided upfront.** Overlapping FVGs — one zone
+  or two? Supply zone inside a demand zone — which wins? Price inside a zone and
+  an FVG at once — what fires? These edge cases are where discretion sneaks back
+  in; the doc must answer them or the code will answer arbitrarily.
+- **Parameters as symbols, not values.** Name every knob and give it a symbol,
+  but don't commit to a value as if it were part of the definition. The knob's
+  *existence* is the definition; its *value* is a parameter to be tested later.
+- **One name per concept.** "Structure break" / "BOS" / "CHoCH" / "MSS" overlap
+  and are used differently by different sources. Declare one canonical name and
+  list the aliases it replaces. This is the actual mechanism behind "unify key
+  terms".
+- **Write the fixture set alongside the definitions, not after.** Take a real
+  week of D1 gold data and hand-mark every instance *as* each definition is
+  written. If a rule can't be cleanly hand-marked from its own written text,
+  it's still discretionary and isn't done. And per above, it's marked blind.
+
+The through-line: none of this is "research SMC more." It's about the *form* the
+definitions take — lifecycle, coordinates, tie-breakers, parameters-as-symbols,
+one canonical name, and a blind hand-marked fixture that proves each rule is
+mechanical the moment it's written.

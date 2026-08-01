@@ -37,12 +37,44 @@ sources:
 # WTI-PHYSICAL in early 2022; without the second name, COT for WTI simply stops
 # in February 2022. If the importer warns that a scope matched nothing, run
 # `python -m btlab.macro.verify` and add the current exact name here.
+#
+# SCOPE NAMES ARE NOT PAIR NAMES. A scope is a label shared with the calendar
+# side, so FX scopes reuse the currency code and a strategy trading GBPUSD asks
+# for scope GBP. The CFTC's FX contracts are all USD-quoted, so the BRITISH
+# POUND contract IS GBPUSD positioning and EURO FX IS EURUSD positioning — the
+# mapping is direct. DXY is deliberately its OWN scope rather than folded into
+# USD, which carries 44k calendar events; index scopes (SPX, NDX) are likewise
+# independent of whatever the broker calls those instruments in data/store/.
+#
+# For the index contracts, note what is NOT used here: the CFTC also publishes
+# "S&P 500 Consolidated" and "NASDAQ-100 Consolidated", whose names are stable
+# across the whole history and would need no rename handling at all. They are
+# rejected because their UNITS are not continuous. Median open interest for
+# S&P 500 Consolidated is 741k in 2014 against the E-mini's 2,947k (~5:1, i.e.
+# full-size-contract equivalents), but 1,987k against 1,967k in 2026 (~1:1).
+# Something changed in how that aggregate is expressed, and a week-over-week
+# position delta across that change is a large fabricated number. A rename
+# declared openly on the line below beats a units shift hidden in an aggregate.
 cot_contracts:
   XAU:
     - "GOLD - COMMODITY EXCHANGE INC."
   WTI:
     - "CRUDE OIL, LIGHT SWEET - NEW YORK MERCANTILE EXCHANGE"   # ..2022-02
     - "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE"             # 2022-02..
+  GBP:
+    - "BRITISH POUND STERLING - CHICAGO MERCANTILE EXCHANGE"    # ..2022
+    - "BRITISH POUND - CHICAGO MERCANTILE EXCHANGE"             # 2022..
+  EUR:
+    - "EURO FX - CHICAGO MERCANTILE EXCHANGE"                   # never renamed
+  DXY:
+    - "U.S. DOLLAR INDEX - ICE FUTURES U.S."                    # ..2022
+    - "USD INDEX - ICE FUTURES U.S."                            # 2022..
+  SPX:
+    - "E-MINI S&P 500 STOCK INDEX - CHICAGO MERCANTILE EXCHANGE"  # ..2022
+    - "E-MINI S&P 500 - CHICAGO MERCANTILE EXCHANGE"              # 2022..
+  NDX:
+    - "NASDAQ-100 STOCK INDEX (MINI) - CHICAGO MERCANTILE EXCHANGE"  # ..2022
+    - "NASDAQ MINI - CHICAGO MERCANTILE EXCHANGE"                    # 2022..
 
 # First year of COT history to fetch. Matches the candle store's start (2014).
 cot_start_year: 2014

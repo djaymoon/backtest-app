@@ -25,6 +25,26 @@ doc — verify by looking. Keep it tight (≤ ~25 lines) and cover:
 Do this proactively each session without being asked; the user uses it to update
 their Claude Project. If they say "skip the summary," don't.
 
+## Session end: logbook entry + context doc
+
+`context/` exists so the external Claude Project can be re-synced by COPY-PASTE
+rather than re-derived. Two artifacts, both maintained by you:
+
+- **`context/PROJECT_CONTEXT.md`** — the living full-project document (planning
+  decisions, architecture, verified current state, what's next). Update the
+  affected sections and the `Last updated` date whenever a session changes
+  something real. Do not let it drift: everything in its "current state" section
+  must be read off the actual repo, not carried forward on faith.
+- **`context/logbook/YYYY-MM-DD-<slug>.md`** — ONE FILE PER SESSION that changed
+  anything. Write it at the end of the session, unprompted. Then add a row to
+  `context/logbook/INDEX.md` (newest first).
+
+A logbook entry is a record the user pastes into a chat, so write prose, not a
+diff: a one-line **Headline**, **What changed** (the decision and the REASON —
+especially any subtle correctness reason, since that is what gets lost), test
+count, and **Open after this session**. If a session only read code and changed
+nothing, don't write an entry.
+
 ## The Multifactor Machine (the system this repo is building toward)
 
 The reference model is Grinold & Kahn, *Active Portfolio Management* — "active
@@ -68,6 +88,12 @@ python -m pytest tests -k "closed_candle" -q          # single test by name
 # import MT5 CSVs from data/raw/ into the canonical parquet store
 python -m btlab.data.importer
 
+# import Dukascopy M1 exports (bid+ask -> mid) and fan out every derived TF.
+# Needs BOTH sides; one-sided prices bias every SL/TP trigger by a full spread.
+python -m btlab.data.dukascopy
+python -m btlab.data.dukascopy --pair XAUUSD
+python -m btlab.data.dukascopy --allow-single-sided   # accept that bias deliberately
+
 # macro layer: ingest -> canonical store -> verify (run verify after EVERY import,
 # and always after changing broker_timezone in config/macro.yaml)
 python -m btlab.macro.importer                    # all sources in config/macro.yaml
@@ -92,10 +118,22 @@ importer logs a warning and skips that source if it is absent).
 Three strictly separated layers. The dashboard only READS what the engine has
 written to disk; the engine never needs the dashboard.
 
-- **`btlab/data/`** — MT5 CSV import → canonical parquet (`data/store/{PAIR}/{TF}.parquet`)
+- **`btlab/data/`** — CSV import → canonical parquet (`data/store/{PAIR}/{TF}.parquet`)
   with validation/quarantine, and the **split-aware loader** (`loader.py`), which is
   the ONLY data API the engine and strategies may use. Split boundaries live in
-  `config/splits.yaml` (train / validation / holdout).
+  `config/splits.yaml` (train / validation / holdout). Two providers, deliberately
+  siblings rather than one branching importer:
+  - `importer.py` — MT5/Exness exports, one file per pair+TF, already at final TF.
+  - `dukascopy.py` — Dukascopy M1 exports. Pairs a **bid** and an **ask** file into
+    a mid series, drops flat-OHLC *and* zero-volume closure bars, verifies the UTC
+    claim against the shape of the trading week (`verify_clock`), then materializes
+    M1 plus every timeframe derivable from it via `resample.py`. Records source
+    hashes, resample rule, price side and the measured bid/ask spread in each
+    `.meta.json`.
+  - `resample.py` — M1 → higher TF. Open-labelled bars on a fixed epoch-anchored
+    grid, no forward-fill (an empty period yields NO bar), and the incomplete final
+    bar is always dropped. `spread` aggregates with `first`, not `max`: the engine
+    fills at the bar's OPEN, so the opening quote is the one actually paid.
 - **`btlab/macro/`** — the macro layer, deliberately a mirror of `btlab/data/`:
   `data/macro/raw/*.tsv` → `importer.py` (+ `providers/`) → the single canonical
   store `data/macro/events.parquet` → split-aware `loader.py`. Providers
@@ -160,8 +198,29 @@ written to disk; the engine never needs the dashboard.
    never update those constants to match new engine output, and never "improve"
    `strategies/ma_cross/`.
 5. **Costs are never zero by default**: a pair missing from `config/costs.yaml`
-   refuses to run. Current XAUUSDm numbers are PLACEHOLDERS the user must replace
-   with real Exness values.
+   refuses to run. Commission, swap and slippage are still PLACEHOLDERS on every
+   pair and must be replaced with real Exness values. **Data source is not
+   execution venue** — candles may come from Dukascopy, but costs must model the
+   account you would actually trade on. XAUUSD's spread uses `mode: measured`,
+   which charges each fill the spread the candle actually recorded, times a
+   `scale` calibrating the provider's quotes to the venue's (0.56 for gold,
+   measured over 2,817 days against Exness's own `<SPREAD>` column). `measured`
+   refuses to load without an explicit `scale` and `fallback` — a default of 1.0
+   would silently assert that the data provider and the broker charge the same,
+   and a missing fallback would make every unrecorded-spread bar a free trade.
+8. **Derived candles never invent data**: `resample.py` may only aggregate. A
+   period with no source minutes produces no bar (never a forward-filled flat
+   one, which a strategy cannot distinguish from a real candle and would let it
+   "trade" a shut market), and the final partial bar is dropped rather than
+   presented as closed. The bin grid is anchored to a fixed epoch, so
+   re-importing a longer export cannot renumber existing bars.
+9. **Price side is recorded, never assumed**: the engine uses candle prices
+   as-is for SL/TP triggers while charging spread separately as cash, so
+   one-sided (bid-only or ask-only) candles put every stop a full spread too far
+   away and every take-profit a full spread too close — always in the strategy's
+   favour, and invisible in the P&L. `dukascopy.py` therefore refuses a
+   single-sided import unless explicitly overridden, and stamps `price_side`
+   into every `.meta.json`.
 6. **Reproducibility**: every run row in `runs.sqlite` must remain sufficient to
    answer "which settings produced this?" — keep params/costs/data-hash recording
    intact when touching `save_run`. Macro-aware runs also record `macro_spec`
@@ -182,7 +241,17 @@ written to disk; the engine never needs the dashboard.
 - Timestamps are tz-naive **broker (Exness server) time** everywhere; timeframes
   use canonical codes M1…H4, D1, W1 (`btlab/timeframes.py`; MT5 "Daily" → D1).
   The one exception is the macro store on disk, which is tz-aware UTC — see
-  invariant 7.
+  invariant 7. Dukascopy stamps genuine UTC, which coincides with broker time
+  (`broker_timezone: Etc/UTC`), so that provider converts nothing either — but it
+  *verifies* the coincidence on every import rather than trusting the header.
+- `real_volume` is **float64** across the whole store. MT5 reports an integer, but
+  tick-derived providers report fractional volume (Dukascopy's median minute is
+  ~0.03) and an int64 cast silently truncates every such row to zero.
+  `tick_volume` stays int64, and is 0 for providers that ship no tick counts.
+- Anything read once per bar in the engine loop must be **O(1)**. `Broker`
+  keeps a running `_realized_pnl` rather than re-summing `trades` in
+  `closed_equity`, because the loop reads it every bar: at D1 that quadratic was
+  invisible, at M1 (4.4M bars) it was 35% of runtime and grew without bound.
 - A strategy opts into macro by DECLARING its universe, exactly like `timeframes`;
   the runner loads that and only that, then records it on the run:
 

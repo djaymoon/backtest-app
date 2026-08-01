@@ -1,13 +1,23 @@
 # Per-pair trading costs. The engine REFUSES to run a pair that is missing here —
 # costs are never zero by default.
 #
-# !! PLACEHOLDER NUMBERS — replace with your real Exness account values !!
-#    (check: MT5 symbol specification for commission/swap; observe typical
-#     session spreads on your account type before trusting any backtest)
+# !! STILL PLACEHOLDERS: commission, swap and slippage on EVERY pair. !!
+#    These are published EXACT values, not estimates — read them off the MT5
+#    symbol specification (right-click symbol -> Specification) and replace them.
+#    Fabricated commission/swap does more damage than an approximate spread,
+#    because swap silently compounds on every position held overnight.
+#
+#    XAUUSD's spread is no longer a placeholder — it is measured per bar; see
+#    that entry below. XAUUSDm's session bands still are.
 #
 # Units: spreads/slippage are in PRICE units (e.g. 0.20 = 20 cents on gold).
 # Sessions are broker-time hour windows; anything not covered uses `default`
 # (rollover spread widening is why default should be the worst number).
+#
+# DATA SOURCE IS NOT EXECUTION VENUE. XAUUSD below is priced from a Dukascopy
+# M1 export, but you would trade it at Exness — so its costs must still be YOUR
+# Exness account's spread/commission/swap, not Dukascopy's. Where the candles
+# came from changes what price you model; it does not change what you pay.
 pairs:
   XAUUSDm:
     contract_size: 100            # oz per 1.0 lot
@@ -18,6 +28,36 @@ pairs:
         - {name: london,  start: "10:00", end: "16:00", spread: 0.20}
         - {name: newyork, start: "16:00", end: "23:00", spread: 0.25}
       default: 0.45               # outside sessions (incl. rollover)
+    commission_per_lot: 0.0       # round-turn, account currency
+    swap_long_per_lot_per_day: -30.0
+    swap_short_per_lot_per_day: 15.0
+    slippage: 0.10                # applied per fill, always adverse
+
+  # Dukascopy-sourced gold (data/store/XAUUSD/, M1 + derived TFs).
+  #
+  # spread mode `measured` charges each fill the spread the market ACTUALLY
+  # showed on that bar, read from the candle's own `spread` column (MT5 points).
+  # This is the one cost input here that is not a guess.
+  #
+  # `scale` is the bridge between data source and execution venue. The store's
+  # spread is DUKASCOPY's; the order would go to EXNESS. Measured over 2,817
+  # overlapping days against Exness's own recorded <SPREAD> column:
+  #     Exness median $0.200  /  Dukascopy median $0.355  =  0.563
+  # cross-checked at 0.556 by matching Dukascopy's 00:00 minute only. Per-day
+  # ratio IQR 0.46-0.68. Re-derive this if you change account type.
+  #
+  # Why not a session band or a flat number: the spread distribution is violently
+  # skewed — median $0.327, p99 $1.04, max $14.74 (45x the median). 1.23% of
+  # minutes exceed 3x median, clustered at the 22:00 rollover and March 2020.
+  # A static model charges an NFP fill what it charges a dead Asia minute, which
+  # makes breakout and news-reactive strategies look far better than they are.
+  XAUUSD:
+    contract_size: 100            # oz per 1.0 lot
+    spread:
+      mode: measured              # flat | session | measured
+      scale: 0.56                 # Dukascopy -> Exness, measured (see above)
+      floor: 0.10                 # guards an implausibly tight quote
+      fallback: 0.35              # bars recording no spread at all (0 points)
     commission_per_lot: 0.0       # round-turn, account currency
     swap_long_per_lot_per_day: -30.0
     swap_short_per_lot_per_day: 15.0

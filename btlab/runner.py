@@ -68,6 +68,24 @@ def _build_macro(cls, feed, *, mode, start, end, allow_holdout):
         end=end,
         allow_holdout=allow_holdout,
     )
+    if events.empty:
+        # A declaration that matches nothing is a bug in the declaration, not a
+        # market with no news. Left alone it produces a strategy whose macro
+        # filters silently never fire — it runs, it trades, and it looks merely
+        # unprofitable rather than broken. Same reasoning as ctx.macro() raising
+        # when uses_macro was never set (see engine/contract.py).
+        #
+        # The common cause is a scope that carries only one kind: XAU and WTI
+        # hold COT rows and no calendar rows, so pairing either with
+        # kinds=["calendar"] empties the universe. Impacts do it too — those are
+        # calendar-only by construction.
+        raise ValueError(
+            f"{cls.name}: declared macro universe matched no events in the "
+            f"{mode!r} split (scopes={list(cls.macro_scopes) or 'ALL'}, "
+            f"kinds={list(cls.macro_kinds) or 'ALL'}, "
+            f"impacts={list(cls.macro_impacts) or 'ALL'}). Widen the "
+            "declaration, or drop uses_macro if the strategy does not need it."
+        )
     spec = {
         "scopes": list(cls.macro_scopes),
         "impacts": list(cls.macro_impacts),
