@@ -17,7 +17,7 @@ doc — verify by looking. Keep it tight (≤ ~25 lines) and cover:
   in `data/store/`, dashboard framework in use.
 - **Open threads / not-built** — user-authored docs still empty
   (`docs/definitions.md`, `docs/kill_criteria.md`), deliberately-deferred v2
-  items, anything mid-migration (e.g. `dashboard_streamlit_backup/`).
+  items, anything mid-migration.
 - **What changed since last time** — if you can tell.
 - **Where we are on the Multifactor Machine** — which stages are real vs. absent
   (see "The Multifactor Machine" below).

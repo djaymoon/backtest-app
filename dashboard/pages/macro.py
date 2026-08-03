@@ -4,10 +4,20 @@ Read-only, like every page here — it renders data/macro/events.parquet and
 computes nothing. Three things it is for:
 
   1. Seeing the week a trade sat in, at a glance.
-  2. Seeing the RELEASE LAG — the gap between when a figure refers to and when
-     it became public. That gap is the look-ahead the engine protects against,
-     and it is invisible in a normal calendar view, so it gets its own column
-     and its own summary card.
+  2. RELEASE TIME IS THE AXIS. Every filter, every sort and the coverage grid
+     cut on `release_time`, never on `event_time`, because release time is what
+     the engine gates on (invariants 1 and 2b) — so "2021" on this page means
+     the same thing it means to a backtest: what was knowable in 2021.
+
+     The gap between the two (period → release) used to be worth a column of
+     its own: while calendar rows carried the RELEASE INSTANT as their event
+     time, the gap was zero for all but the COT rows, and a chip on a row meant
+     something. Since `event_ts` was re-keyed to the MT5 `period` — the interval
+     the figure describes — the gap is positive on 84% of the store with a
+     median of 37 days, which is just "June's payrolls print in July": a
+     property of the SERIES, not a flag on the row. So it is summarised once in
+     the hero and the per-row column is gone. Both timestamps are still shown,
+     so the gap is still readable where it matters.
   3. Coverage: which years, scopes AND KINDS are actually populated, so a
      strategy is never quietly backtested across a span where macro context is
      missing. Coverage is broken out per kind because a scope is no longer one
@@ -60,14 +70,31 @@ def _fmt_value(v) -> str:
     return f"{v:,.2f}" if abs(v) < 1e6 else f"{v:,.0f}"
 
 
-def _lag_cell(lag: pd.Timedelta) -> str:
-    """Release lag. Zero is the normal case (a scheduled print is public the
-    instant it refers to); anything positive is where look-ahead would live."""
-    if pd.isna(lag) or lag == pd.Timedelta(0):
+def _lag_text(lag: pd.Timedelta) -> str:
+    """A period→release gap as text, SIGNED — the gap genuinely runs both ways.
+
+    A forecast describes a period that has not happened yet (Germany's GfK,
+    Japan's 2-month-ahead IP forecast: 647 rows), so its release PRECEDES its
+    period and the gap is negative. The version of this that prefixed a bare
+    "+" printed those as "+-720.0h", and printed them in hours because the
+    day/hour branch tested the signed value against 24 rather than its
+    magnitude. This costs nothing in look-ahead terms — nothing gates on event
+    time — so a negative gap is a fact to display, not an error to hide.
+    """
+    if pd.isna(lag):
         return "—"
     hours = lag.total_seconds() / 3600
-    text = f"{hours / 24:.1f}d" if hours >= 24 else f"{hours:.1f}h"
-    return f'<span class="pt-chip">+{text}</span>'
+    sign = theme.MINUS if hours < 0 else ""
+    hours = abs(hours)
+    return f"{sign}{hours / 24:.0f}d" if hours >= 24 else f"{sign}{hours:.1f}h"
+
+
+def _period_cell(ts: pd.Timestamp) -> str:
+    """The interval a figure describes. 86% of calendar rows are a bare period
+    marker stamped at midnight, and printing "00:00" after every one of them is
+    the noise this column exists to avoid; the rest carry a genuine intraday
+    stamp and keep it."""
+    return f"{ts:%Y-%m-%d}" if (ts.hour, ts.minute) == (0, 0) else f"{ts:%Y-%m-%d %H:%M}"
 
 
 @ui.page("/macro")
@@ -89,21 +116,28 @@ def macro_page() -> None:
             return
 
         lag = df["release_time"] - df["event_time"]
-        delayed = df[lag > pd.Timedelta(0)]
+        leads = int((lag < pd.Timedelta(0)).sum())
         positioning = df[df["kind"] == "cot"]
 
         theme.hero([
             ("EVENTS", f"{len(df):,}", "", f"{df['scope'].nunique()} SCOPES · "
                                           f"{df['kind'].nunique()} KINDS"),
-            ("SPAN", f"{df['event_time'].min():%Y}–{df['event_time'].max():%Y}", "",
-             f"{df['event_time'].min():%d %b %Y} → {df['event_time'].max():%d %b %Y}"),
+            # SPAN is a RELEASE span — what this store made knowable, and when.
+            # On event time it would claim to reach 2027, which is not data the
+            # store holds but a forecast published in 2026 about a 2027 period.
+            ("SPAN", f"{df['release_time'].min():%Y}–{df['release_time'].max():%Y}", "",
+             f"{df['release_time'].min():%d %b %Y} → {df['release_time'].max():%d %b %Y}"),
             # positioning gets its own tile because it is the kind you cannot
             # read off the calendar table below — those rows have no actual,
             # forecast or previous, so they look empty there
             ("POSITIONING", f"{len(positioning):,}", "",
              f"{positioning['scope'].nunique()} COT SCOPES · WEEKLY"),
-            ("DELAYED", f"{len(delayed):,}", "",
-             f"MAX LAG {lag.max().days}D · RELEASED AFTER THE FACT"),
+            # the whole of what the per-row LAG column used to say, said once.
+            # A count of "delayed" rows stood here while delay was rare; it is
+            # now 84% of the store, and a tile reporting that most rows are
+            # normal reports nothing at all.
+            ("REPORTING LAG", _lag_text(lag.median()), "",
+             f"MEDIAN PERIOD→RELEASE · MAX {_lag_text(lag.max())} · {leads:,} LEAD"),
         ])
 
         state = {"scope": [], "kind": [], "impact": [], "year": [],
@@ -118,14 +152,17 @@ def macro_page() -> None:
                 view = view[view["kind"].isin(state["kind"])]
             if state["impact"]:
                 view = view[view["impact"].isin(state["impact"])]
+            # year/month cut on RELEASE time — see the page docstring. A COT
+            # report dated 30 Dec and published 2 Jan belongs to January here,
+            # because January is when a strategy could have acted on it.
             if state["year"]:
-                view = view[view["event_time"].dt.year.isin(state["year"])]
+                view = view[view["release_time"].dt.year.isin(state["year"])]
 
             # month tabs come BEFORE the month filter is applied, so an empty
             # month is visibly empty rather than missing
             _render_months(view, state["month"], on_month)
             if state["month"] is not None:
-                view = view[view["event_time"].dt.month == state["month"]]
+                view = view[view["release_time"].dt.month == state["month"]]
 
             if view.empty:
                 theme.empty_state("No macro events match this filter. Clear filters to see everything.")
@@ -164,7 +201,7 @@ def macro_page() -> None:
                       clearable=True, on_change=on_change("kind")).classes("min-w-[150px]")
             ui.select(sorted(df["impact"].dropna().unique()), label="Impact", multiple=True,
                       clearable=True, on_change=on_change("impact")).classes("min-w-[150px]")
-            ui.select(sorted(df["event_time"].dt.year.unique().tolist()), label="Year",
+            ui.select(sorted(df["release_time"].dt.year.unique().tolist()), label="Year",
                       multiple=True, clearable=True,
                       on_change=on_change("year")).classes("min-w-[150px]")
 
@@ -187,9 +224,10 @@ def _period_label(state: dict) -> str:
 
 
 def _render_months(view: pd.DataFrame, current: int | None, on_select) -> None:
-    """Month tabs. Without them the table's newest-first cut only ever reaches
-    back a few weeks, so a filtered year shows December and nothing else."""
-    counts = view["event_time"].dt.month.value_counts()
+    """Month tabs, by RELEASE month. Without them the table's newest-first cut
+    only ever reaches back a few weeks, so a filtered year shows December and
+    nothing else."""
+    counts = view["release_time"].dt.month.value_counts()
     items: list[tuple[str, object, bool]] = [("All", None, True)]
     items += [(name, m, counts.get(m, 0) > 0) for m, name in enumerate(MONTHS, start=1)]
     theme.tab_strip(items, current, on_select)
@@ -205,9 +243,13 @@ def _render_coverage(view: pd.DataFrame) -> None:
     invisible behind the one that continues, which is precisely the "quietly
     backtested across a span where macro context is missing" failure this card
     exists to prevent.
+
+    Bucketed by RELEASE year, matching the Year filter above it — on event year
+    the two would disagree, and a year-filtered view would report counts spread
+    across its neighbours.
     """
     pivot = (
-        view.assign(year=view["event_time"].dt.year)
+        view.assign(year=view["release_time"].dt.year)
         .pivot_table(index=["scope", "kind"], columns="year", values="key", aggfunc="count")
         .fillna(0)
         .astype(int)
@@ -420,20 +462,19 @@ def _render_cot_card(scope: str, g: pd.DataFrame) -> None:
 
 
 def _render_table(view: pd.DataFrame, limit: int, period: str, on_more) -> None:
-    """Most recent events first — the release-lag column is the point."""
+    """Most recently RELEASED first — the same ordering the engine reveals rows
+    in, and the same key the filters above cut on."""
     recent = view.sort_values("release_time", ascending=False).head(limit)
 
     rows = []
     for _, r in recent.iterrows():
-        lag = r["release_time"] - r["event_time"]
         impact = r["impact"] or ""
         impact_cell = (f'<span class="pt-chip">{theme.esc(impact.upper())}</span>'
                        if impact == "high" else theme.esc(impact.upper()) or "—")
         rows.append(
             "<tr>"
-            f'<td>{r["event_time"]:%Y-%m-%d %H:%M}</td>'
             f'<td>{r["release_time"]:%Y-%m-%d %H:%M}</td>'
-            f'<td class="num">{_lag_cell(lag)}</td>'
+            f'<td>{_period_cell(r["event_time"])}</td>'
             f'<td>{theme.esc(r["scope"])}</td>'
             f'<td>{theme.esc(r["kind"])}</td>'
             f'<td>{theme.esc(r["country"])}</td>'
@@ -448,7 +489,11 @@ def _render_table(view: pd.DataFrame, limit: int, period: str, on_more) -> None:
     # KIND earns a column because a scope is no longer one thing: GBP and EUR
     # carry both calendar releases and COT reports, and a positioning row is
     # otherwise identifiable only by its blank actual/forecast/previous.
-    header = ('<tr><th>EVENT TIME</th><th>RELEASED</th><th class="num">LAG</th>'
+    # RELEASED leads and PERIOD follows it, in that order: release time is the
+    # sort key, the filter key and the only one the engine gates on, so it is
+    # the column the eye should land on first. Period is the secondary fact —
+    # which interval the figure describes.
+    header = ('<tr><th>RELEASED</th><th>PERIOD</th>'
               "<th>SCOPE</th><th>KIND</th><th>CC</th><th>IMPACT</th><th>EVENT</th>"
               '<th class="num">ACTUAL</th><th class="num">FORECAST</th>'
               '<th class="num">PREVIOUS</th></tr>')
@@ -461,8 +506,11 @@ def _render_table(view: pd.DataFrame, limit: int, period: str, on_more) -> None:
             older = min(PAGE_ROWS, len(view) - len(recent))
             theme.mono_button(f"Load {older:,} older", on_more)
         ui.label(
-            "Event time is what the figure refers to; released is when it became "
-            "public. A positive lag is exactly the window where look-ahead bias "
-            "lives — the engine only reveals an event once its release time has "
-            "passed."
+            "Released is when a figure became public; period is the interval it "
+            "describes. Everything here — sort, year, month — cuts on released, "
+            "because that is the only one the engine gates on: an event is "
+            "revealed once its release time has passed, whatever period it "
+            "refers to. The gap between the two is normal reporting delay (a "
+            "month's payrolls print the month after) and is summarised in "
+            "REPORTING LAG above rather than repeated on every row."
         ).classes("pt-prose")

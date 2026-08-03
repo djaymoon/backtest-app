@@ -148,6 +148,75 @@ async def test_macro_month_tab_filters_events(populated, user: User) -> None:
     assert "off" in jan.classes and "click" not in jan._event_listeners
 
 
+@pytest.fixture
+def straddling_macro(populated):
+    """A calendar figure whose PERIOD and RELEASE fall in different months, and
+    a forecast that leads its period. The real store is full of both — 84% of
+    rows have a positive gap, 647 have a negative one — but every other fixture
+    here sets the two timestamps equal, which is exactly the arrangement that
+    made the event-time/release-time distinction invisible in tests."""
+    make_macro_store(populated, [
+        MacroEvent(
+            source="mt5_calendar", kind="calendar", scope="USD", key="Nonfarm Payrolls",
+            country="US", impact="high", actual=250.0, forecast=240.0, previous=230.0,
+            event_ts_utc=datetime(2021, 5, 1, tzinfo=timezone.utc),      # May period
+            release_ts_utc=datetime(2021, 6, 4, 13, 30, tzinfo=timezone.utc),  # June print
+        ),
+        MacroEvent(
+            source="mt5_calendar", kind="calendar", scope="EUR", key="GfK Consumer Climate",
+            country="DE", impact="medium", actual=None, forecast=-8.0, previous=-9.0,
+            event_ts_utc=datetime(2021, 7, 1, tzinfo=timezone.utc),      # July period...
+            release_ts_utc=datetime(2021, 6, 25, 6, 0, tzinfo=timezone.utc),  # ...published June
+        ),
+    ])
+    return populated
+
+
+async def test_macro_filters_cut_on_release_not_period(straddling_macro, user: User) -> None:
+    """A split boundary is a KNOWLEDGE boundary (invariant 1), so the page must
+    agree with the engine about which month a figure belongs to: the month it
+    was PUBLISHED. A May-period payroll printed in June is a June row here, and
+    a July-period forecast published in June is one too — filtering on period
+    would file the first under May and the second under July, neither of which
+    is a month a strategy could have traded it in."""
+    await user.open("/macro")
+
+    user.find(marker="tab:Jun").click()
+    await user.should_see(content="Nonfarm Payrolls")
+    await user.should_see(content="GfK Consumer Climate")
+
+    # neither period month may be selectable — no row was knowable in either
+    for month in ("May", "Jul"):
+        tab = user.find(marker=f"tab:{month}").elements.pop()
+        assert "off" in tab.classes, f"{month} has rows only under period filtering"
+
+
+async def test_macro_table_drops_the_lag_column(straddling_macro, user: User) -> None:
+    """The per-row gap was a meaningful chip only while calendar rows carried
+    the release instant as their event time. Re-keyed to the period, it fires on
+    84% of rows and reports nothing; it lives in the hero now. RELEASED leads,
+    PERIOD follows."""
+    await user.open("/macro")
+    table = next(str(e.content) for e in user.find(ui.html).elements
+                 if "PREVIOUS</th>" in str(e.content))
+    assert "<th>RELEASED</th><th>PERIOD</th>" in table
+    assert "LAG" not in table
+
+
+async def test_macro_hero_lag_signs_a_lead_rather_than_printing_plus_minus(
+    straddling_macro, user: User
+) -> None:
+    """A forecast's release precedes its period, so its gap is negative. The
+    hero must be able to say so: the earlier formatter prefixed a bare "+" and
+    rendered those rows as "+-720.0h"."""
+    await user.open("/macro")
+    await user.should_see(content="REPORTING LAG")
+    hero = next(str(e.content) for e in user.find(ui.html).elements
+                if "REPORTING LAG" in str(e.content))
+    assert "+-" not in hero
+    assert "1 LEAD" in hero      # the GfK row, counted not swallowed
+
+
 async def test_macro_cot_card_shows_week_over_week_change(populated, user: User) -> None:
     """COT rows carry no actual/forecast/previous, so the calendar table shows
     them as blanks. The positioning card is where they become readable, and what

@@ -1,6 +1,6 @@
 # Backtest Lab — Project Context
 
-**Last updated: 2026-08-03**
+**Last updated: 2026-08-04**
 
 The living record of this project: what was decided, what exists, and what is
 next. Copy this whole file into the Claude chat project to re-sync it.
@@ -334,7 +334,7 @@ construction — in that order.
 | Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
 | Concepts | `btlab/concepts/` | 🚫 blocked — waiting on `docs/definitions.md` |
 
-**Tests:** ✅ **333 passed** (`python -m pytest tests -q`). Was 127 four
+**Tests:** ✅ **336 passed** (`python -m pytest tests -q`). Was 127 four
 syncs ago; `test_resample.py` and `test_dukascopy.py` took it to 165, the macro
 COT/perf/dashboard work to 183, and the measured-spread cost model and its
 follow-ups the rest. Dashboard tests use
@@ -415,6 +415,26 @@ real render/exception coverage, not an HTTP-200 check.
   the one that survives because it is what a strategy declares via
   `macro_kinds`. Source is a computed provenance line under COVERAGE, so it
   starts carrying information again the day a kind gains a second feed.
+
+  **The macro page's axis is `release_time`, everywhere** — Year filter, Month
+  tabs, coverage grid, table sort and the SPAN tile. It has to be, because a
+  split boundary is a knowledge boundary (invariant 1) and `load_macro()`
+  filters the same way; while the page cut on `event_time` it filed a
+  May-period payroll published 4 June under May and the engine filed it under
+  June, which with a 36-day median gap is most of the store off by a month.
+  SPAN on event time also claimed to reach 2027 — a GfK *forecast* published in
+  2026, not data the store holds.
+
+  There is deliberately **no per-row LAG column**. The period→release gap was a
+  meaningful chip only while calendar `event_ts` held the release instant
+  (zero for ~every calendar row, firing only on COT's 3 days). Re-keyed to the
+  reference period, it fires on 84% of rows with a 36-day median and says only
+  that a monthly figure prints the month after — a property of the series, not
+  a flag on the row. It is summarised once in the `REPORTING LAG` hero tile
+  (median, max, and the count of forecast rows whose release *leads* their
+  period). Both timestamps remain in the table, RELEASED first. None of the
+  look-ahead protection ever lived in that column; it lives in
+  `macro/loader.py` and `MacroFeed`.
 - **Version control:** ✅ git initialized — `7dfcc6c "Initial commit: backtest
   lab with macro layer"`.
 
@@ -422,7 +442,9 @@ real render/exception coverage, not an HTTP-200 check.
 
 - 📝 `docs/definitions.md` and `docs/kill_criteria.md` — still format spec only,
   no content. Yours to write; both are gatekeepers.
-- 🔄 `dashboard_streamlit_backup/` still present (pre-NiceGUI version).
+- ✅ `dashboard_streamlit_backup/` **removed 2026-08-04.** The NiceGUI dashboard
+  had been the only live one for several syncs; the pre-migration Streamlit copy
+  was dead weight and stays recoverable from git history.
 - ✅ Costs are settled. Every input is measured or read off the specification
   except `slippage: 0.10`, a modelling assumption by nature. Note **data source is
   not execution venue**: the candles are Dukascopy, the fills would be Exness, and
@@ -498,7 +520,8 @@ The critical path is still **yours, not the code's**.
    the whole Dukascopy provider. Note `.gitignore` was updated first: the raw M1
    exports (273.8 MB each) and `M1.parquet` (124.8 MB) exceed GitHub's 100 MB
    per-file limit and are now excluded; H1-and-up stay tracked.
-5. **Remove `dashboard_streamlit_backup/`** once NiceGUI is confirmed good.
+5. ~~Remove `dashboard_streamlit_backup/`~~ ✅ **done 2026-08-04.** NiceGUI
+   confirmed good over several syncs; the Streamlit copy is deleted.
 6. ~~Re-import the macro store~~ ✅ **done 2026-08-03.** 4,592/4,592 COT rows
    carry `nonrept_*`, zero-sum identity exact on every row, two consecutive runs
    produce an identical sha256.
