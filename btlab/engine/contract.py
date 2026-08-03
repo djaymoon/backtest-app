@@ -69,11 +69,21 @@ class Context:
                                               kind=kind, n=n)
 
     def macro_ahead(self, within, *, scope=None, impact=None, kind=None) -> pd.DataFrame:
-        """Events SCHEDULED within the given timedelta of now.
+        """Events due to be PUBLISHED within the given timedelta of now.
 
         The schedule is public in advance, so this is not look-ahead — but the
         `actual` column is masked to NaN, because the number is not. Use for
         release-avoidance ("don't open into high-impact USD news").
+
+        The window is measured on release_time, not on the date the figure
+        refers to: a COT report is dated Tuesday and published the following
+        Friday, and the Friday is what a blackout rule needs to avoid.
+
+        Every kind the strategy declared is in scope here. `macro_kinds` is
+        applied when the universe is loaded, so a strategy that declared
+        kinds=["calendar"] sees no positioning rows; one that declared no kinds
+        gets all of them and should pass `kind="calendar"` if its blackout rule
+        is only meant to dodge scheduled economic releases.
         """
         return self._require_macro().upcoming(self.i, within, scope=scope,
                                               impact=impact, kind=kind)

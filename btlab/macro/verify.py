@@ -4,22 +4,29 @@
     python -m btlab.macro.verify --tsv data/macro/raw/mt5_calendar_export.tsv
 
 Run this after every import, and ALWAYS after changing broker_timezone. It
-answers four questions:
+answers six questions:
 
   1. Are the timestamps right?      known-release anchor test
   2. How deep is the history?       per-year coverage
   3. Did dedup destroy anything?    collision analysis against the raw TSV
   4. Does the data look sane?       scopes, impact spread, fill rates
+  5. Is each series continuous?     previous[N] vs actual[N-1] chain integrity
+  6. Is the COT parse still valid?  reported vs derived nonreportable leg
 
 Check 1 is the one that matters. Everything downstream — every macro-aware
 backtest — is built on the assumption that a release instant is recorded
 correctly, and a wrong timezone breaks that assumption silently: no exception,
 no missing data, just every event sitting on the wrong candle.
+
+Checks 5 and 6 exist because the failures they catch are equally silent, and
+check 5 has the useful property that it works off the STORE ALONE — check 3
+needs the raw TSV still to be sitting there, which after a few months it is not.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -44,15 +51,23 @@ def _h(title: str) -> None:
 
 
 def check_anchor(df: pd.DataFrame) -> float:
-    """Return the % of anchor events landing on their expected NY time."""
-    _h("1. TIMESTAMP ANCHOR  (converted to New York local time)")
+    """Return the % of anchor events landing on their expected NY time.
+
+    Anchors on release_ts_utc, NOT event_ts_utc. "CPI prints at 08:30 New York"
+    is a statement about PUBLICATION; event_ts_utc is the start of the month the
+    figure describes, which lands on midnight of the first and would make this
+    check meaningless. The two columns were equal for calendar rows until the
+    export gained its `period` column, so this looked right either way — which
+    is exactly the kind of coincidence that turns into a silent failure later.
+    """
+    _h("1. TIMESTAMP ANCHOR  (release time, converted to New York local time)")
 
     # Only PAST events are tested — future entries can carry provisional times.
     past = df[(df.scope == "USD") & df.actual.notna()].copy()
     if past.empty:
         print("  no past USD events with actual values — cannot anchor")
         return 0.0
-    past["ny"] = past.event_ts_utc.dt.tz_convert("America/New_York")
+    past["ny"] = past.release_ts_utc.dt.tz_convert("America/New_York")
 
     total_ok = total_n = 0
     for name, want in ANCHORS.items():
@@ -159,9 +174,15 @@ def check_sanity(df: pd.DataFrame) -> None:
 
     lag = (df.release_ts_utc - df.event_ts_utc)
     delayed = df[lag > pd.Timedelta(0)]
-    print(f"\n  rows released LATER than they refer to: {len(delayed)}")
+    print(f"\n  rows released LATER than they refer to: {len(delayed)} "
+          f"({100 * len(delayed) / len(df):.0f}%)")
     if len(delayed):
-        print(f"    max lag: {lag.max()}  (this is the look-ahead the loader protects)")
+        print("    EXPECTED, and the higher the better — this is the gap the split")
+        print("    filter and MacroFeed both key on. A monthly figure describes a")
+        print("    period that ended weeks before it was published; COT is dated")
+        print("    Tuesday and printed the Friday after. Only same-instant events")
+        print("    (speeches, holidays) should have no lag at all.")
+        print(f"    max lag: {lag.max()}")
         for source, n in delayed.source.value_counts().items():
             print(f"    {source:<16}{n:>8}")
 
@@ -177,6 +198,108 @@ def check_sanity(df: pd.DataFrame) -> None:
     print(f"\n  USD high-impact events: {len(usd_high)}")
     for k, v in usd_high.key.value_counts().head(8).items():
         print(f"    {v:>5}  {k}")
+
+
+def check_chain(df: pd.DataFrame) -> float:
+    """Within each series, `previous` on release N should be `actual` on N-1.
+
+    A collapsed dedup key breaks that chain: drop one of two simultaneously
+    published reference periods and the survivor's `previous` refers to a row
+    that is no longer in the store. So does a missing release. Neither leaves
+    any other trace — the rows that remain are individually perfect.
+
+    The value of this over check 3 is that it needs only the STORE. Check 3
+    compares against the raw TSV, which stops being available the moment that
+    file is moved or the export is regenerated, and it cannot see a release the
+    source never sent at all.
+
+    Measured on the 2026-08 store before the `period` fix: 155 / 116,506
+    (0.13%), concentrated in exactly the series that were colliding.
+    """
+    _h("5. SERIES CHAIN INTEGRITY  (previous[N] == actual[N-1])")
+
+    cal = df[df.kind == "calendar"].sort_values("release_ts_utc", kind="stable").copy()
+    if cal.empty:
+        print("  no calendar rows — nothing to chain")
+        return 0.0
+
+    cal["prior_actual"] = cal.groupby(["scope", "country", "key"], sort=False)["actual"].shift(1)
+    checkable = cal.dropna(subset=["actual", "previous", "prior_actual"])
+    if checkable.empty:
+        print("  no series long enough to chain")
+        return 0.0
+
+    broken = checkable[checkable.previous != checkable.prior_actual]
+    rate = 100 * len(broken) / len(checkable)
+    print(f"  consecutive pairs checkable : {len(checkable):,}")
+    print(f"  previous != prior actual    : {len(broken):,}  ({rate:.2f}%)")
+    if len(broken):
+        print("\n  top series by break count:")
+        for (scope, key), n in broken.groupby(["scope", "key"]).size().sort_values(
+                ascending=False).head(8).items():
+            print(f"    {n:>5}  {scope}  {key}")
+        print("\n  A break means the store is missing a release the source's own")
+        print("  `previous` still points at — usually two reference periods that")
+        print("  collapsed onto one dedup key. Compare against check 3.")
+    else:
+        print("\n  Every series is continuous. No release is missing.")
+    return rate
+
+
+def check_cot_parse(df: pd.DataFrame) -> int:
+    """COT rows must carry a REPORTED nonreportable leg, not a derived one.
+
+    The zero-sum identity (noncomm + comm + nonreportable == 0) is what
+    validates the column picking in providers/cot.py, and it can only be checked
+    against a reported third leg — checking a derived one against the identity
+    it was computed from is circular, so cot.py skips those rows.
+
+    That is the hole this closes: a CFTC column rename pushes every row onto the
+    derived path, which disables the check in the same instant it introduces the
+    mis-parse the check exists to catch. Real annual files always carry the
+    columns, so a derived row IN THE STORE is a rename alarm. Returns the count.
+    """
+    _h("6. COT PARSE VALIDITY  (reported vs derived nonreportable leg)")
+
+    cot = df[df.kind == "cot"]
+    if cot.empty:
+        print("  no COT rows in the store")
+        return 0
+
+    payloads = [_payload(v) for v in cot.payload]
+    missing = sum("nonrept_net" not in p for p in payloads)
+    derived = sum(p.get("nonrept_derived") is True for p in payloads)
+    print(f"  COT rows                : {len(cot):,}")
+    print(f"  with a nonreportable leg: {len(cot) - missing:,}")
+    print(f"  DERIVED from the identity: {derived:,}")
+
+    if missing:
+        print(f"\n  !! {missing} rows predate the nonreportable field — re-import to backfill.")
+    if derived:
+        print("\n  !! RENAME ALARM. A derived leg means the CFTC's nonreportable")
+        print("     columns were not found, which also disables the zero-sum check")
+        print("     in providers/cot.py. Verify the column picks before trusting")
+        print("     any positioning read off this store.")
+    elif not missing:
+        deviations = [abs(p["noncomm_net"] + p["comm_net"] + p["nonrept_net"])
+                      for p in payloads
+                      if all(p.get(k) is not None
+                             for k in ("noncomm_net", "comm_net", "nonrept_net"))]
+        if deviations:
+            print(f"\n  zero-sum identity: max deviation {max(deviations):,.0f} contracts "
+                  f"over {len(deviations):,} rows")
+            print("  Every contract has a long and a short side and the three trader")
+            print("  categories are exhaustive, so this is the check that would catch")
+            print("  the picker latching onto the wrong series.")
+    return derived + missing
+
+
+def _payload(value) -> dict:
+    try:
+        loaded = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def main(argv=None) -> int:
@@ -200,8 +323,13 @@ def main(argv=None) -> int:
     check_coverage(df)
     check_dedup(df, tsv)
     check_sanity(df)
+    check_chain(df)
+    cot_problems = check_cot_parse(df)
     print()
-    return 0 if pct > 90 else 1
+    # The anchor and the COT parse are the two that make the store untrustworthy
+    # rather than merely incomplete, so they set the exit code. Chain breaks are
+    # reported but do not fail: some are legitimately the source's own gaps.
+    return 0 if (pct > 90 and cot_problems == 0) else 1
 
 
 if __name__ == "__main__":

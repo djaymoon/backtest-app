@@ -65,7 +65,12 @@ def macro_df() -> pd.DataFrame:
 
 
 COT_FIELDS = ("noncomm_long", "noncomm_short", "noncomm_net",
-              "comm_long", "comm_short", "comm_net", "open_interest")
+              "comm_long", "comm_short", "comm_net",
+              # the third leg — small traders, the residual that closes the
+              # book (noncomm + comm + nonrept == 0). NaN for rows imported
+              # before the field existed; re-run the macro importer to backfill.
+              "nonrept_long", "nonrept_short", "nonrept_net",
+              "open_interest")
 
 
 def _payload(value) -> dict:

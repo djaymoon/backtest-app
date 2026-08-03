@@ -121,6 +121,40 @@ def test_filters_and_n(feed) -> None:
     assert mf.released(1, scope=["USD", "EUR"], impact="high", n=1)["key"].tolist() == ["eur high"]
 
 
+def test_impact_filter_does_not_delete_positioning_rows(feed) -> None:
+    """REGRESSION. Impact is a CALENDAR concept — every COT row carries a null
+    impact by construction. A bare .isin() therefore drops 100% of positioning,
+    so a strategy declaring macro_impacts=["high"] loads its COT rows correctly
+    (loader.py gets this right) and then loses every one of them at
+    ctx.macro(impact="high"). Both layers filter, so both need the rule."""
+    events = _macro([
+        ("2020-01-01 08:00", "2020-01-01 08:00", "GBP", "cal high", "high", 1.0),
+        ("2020-01-01 09:00", "2020-01-01 09:00", "GBP", "cal low", "low", 2.0),
+        ("2020-01-01 10:00", "2019-12-31 00:00", "GBP", "positioning", None, 3.0),
+    ])
+    events.loc[events["key"] == "positioning", "kind"] = "cot"
+    mf = MacroFeed(events, feed)
+
+    assert mf.released(1, impact="high")["key"].tolist() == ["cal high", "positioning"]
+    # the unrated CALENDAR row is still correctly excluded — an unrated release
+    # genuinely does not satisfy "high"
+    assert "cal low" not in mf.released(1, impact="high")["key"].tolist()
+
+
+def test_impact_filter_keeps_positioning_in_the_forward_view(feed) -> None:
+    """The blackout direction of the same bug: upcoming() reads the same cached
+    view, so an impact-filtered forward window must still see a COT release
+    coming. Otherwise a high-impact-only strategy never blacks out for one."""
+    events = _macro([("2020-01-03 20:30", "2019-12-31 00:00", "GBP", "COT", None, 5.0)])
+    events["kind"] = "cot"
+    mf = MacroFeed(events, feed)
+
+    ahead = mf.upcoming(0, pd.Timedelta(days=2), impact="high")
+    assert ahead["key"].tolist() == ["COT"]
+    assert ahead["actual"].isna().all()
+    assert mf.next_release(0, impact="high") == pd.Timestamp("2020-01-03 20:30")
+
+
 def test_next_release(feed) -> None:
     events = _macro([
         ("2020-01-01 08:00", "2020-01-01 08:00", "USD", "past", "high", 1.0),
@@ -223,9 +257,28 @@ def test_released_view_is_not_corrupted_by_repeated_calls(busy) -> None:
 def test_next_release_matches_a_naive_scan_at_every_bar(busy) -> None:
     events, feed = busy
     mf = MacroFeed(events, feed)
-    ordered = events.sort_values("event_time").reset_index(drop=True)
+    # release_time, not event_time — the busy fixture sets them equal, so only
+    # a scan written against the column the method actually promises is a check
+    ordered = events.sort_values("release_time").reset_index(drop=True)
     for i in range(len(feed)):
         clock = pd.Timestamp(feed.entry_closes[i])
-        ahead = ordered[(ordered["event_time"] >= clock) & (ordered["scope"] == "USD")]
-        want = None if ahead.empty else ahead["event_time"].iloc[0]
+        ahead = ordered[(ordered["release_time"] >= clock) & (ordered["scope"] == "USD")]
+        want = None if ahead.empty else ahead["release_time"].iloc[0]
         assert mf.next_release(i, scope="USD") == want, f"bar {i}"
+
+
+def test_upcoming_windows_on_release_time_not_event_time(feed) -> None:
+    """REGRESSION: the forward view used to index event_time. For COT — dated
+    Tuesday, published the Friday after — that answers about the wrong instant
+    in both directions: it reports a blackout days before the report exists and
+    none at all when it actually prints."""
+    events = _macro([("2020-01-03 20:30", "2019-12-31 00:00", "GBP", "COT", None, 5.0)])
+    mf = MacroFeed(events, feed)
+
+    # candle 0 closes 2020-01-02 00:00; the report is published 2020-01-03 20:30
+    assert mf.upcoming(0, pd.Timedelta(hours=12)).empty       # still >12h away
+    assert mf.upcoming(0, pd.Timedelta(days=2))["key"].tolist() == ["COT"]
+    assert mf.next_release(0) == pd.Timestamp("2020-01-03 20:30")
+    # and it is never treated as already released while it sits in that gap
+    assert mf.released(0).empty
+    assert mf.released(1).empty

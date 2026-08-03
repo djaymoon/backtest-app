@@ -99,6 +99,13 @@ python -m btlab.data.dukascopy --allow-single-sided   # accept that bias deliber
 python -m btlab.macro.importer                    # all sources in config/macro.yaml
 python -m btlab.macro.importer --sources mt5_calendar --replace
 python -m btlab.macro.verify
+# The importer ABORTS rather than lose data quietly. Three guards, three flags:
+python -m btlab.macro.importer --allow-skipped-sources  # a source collected 0 events
+python -m btlab.macro.importer --allow-collisions       # rows share a dedup key but differ
+# Calendar ingest starts OUTSIDE Python: run tools/export_calendar.mq5 inside MT5,
+# put the TSV in data/macro/raw/, then import. An export that gained the `period`
+# column re-keys every calendar row, so that import needs --replace (the importer
+# detects the transition and says so rather than silently doubling the store).
 
 # run a backtest batch (headless; the only writer of results/)
 python -m btlab.runner config/runs/smoke.yaml
@@ -135,14 +142,23 @@ written to disk; the engine never needs the dashboard.
     bar is always dropped. `spread` aggregates with `first`, not `max`: the engine
     fills at the bar's OPEN, so the opening quote is the one actually paid.
 - **`btlab/macro/`** — the macro layer, deliberately a mirror of `btlab/data/`:
-  `data/macro/raw/*.tsv` → `importer.py` (+ `providers/`) → the single canonical
-  store `data/macro/events.parquet` → split-aware `loader.py`. Providers
-  (`mt5_calendar`, `cftc_cot`) run at IMPORT time only — a backtest reads the
-  frozen parquet and never touches the network. Every record carries TWO
-  timestamps, `event_ts_utc` (what it refers to) and `release_ts_utc` (when it
-  became public); the gap between them is where look-ahead lives. `verify.py`
-  is the post-import check. Store is UTC; `config/macro.yaml`'s
-  `broker_timezone` bridges it to broker-time candles at exactly one point.
+  `tools/export_calendar.mq5` → `data/macro/raw/*.tsv` → `importer.py`
+  (+ `providers/`) → the single canonical store `data/macro/events.parquet` →
+  split-aware `loader.py`. Providers (`mt5_calendar`, `cftc_cot`) run at IMPORT
+  time only — a backtest reads the frozen parquet and never touches the network.
+  Every record carries TWO timestamps, `event_ts_utc` (what it refers to) and
+  `release_ts_utc` (when it became public); the gap between them is where
+  look-ahead lives. **Both sources populate both, honestly** — the calendar's
+  `event_ts` is the MT5 `period` (the interval the figure describes), NOT the
+  release instant. It used to be the release instant, on the reasoning that a
+  scheduled release refers to the moment it prints; that is false whenever an
+  agency publishes two reference periods at once (the BEA's Feb+Mar 2019 PCE
+  after the shutdown, Japan's MOF holiday double-weeks), and those rows then
+  collided on the dedup key and one was destroyed. `verify.py` is the
+  post-import check. Store is UTC; `config/macro.yaml`'s `broker_timezone`
+  bridges it to broker-time candles at exactly one point.
+  `tools/export_calendar.mq5` is stage one and lives in the repo precisely
+  because it once did not, and the missing column could not be added.
 - **`btlab/engine/`** — event loop (`engine.py`) stepping on the entry timeframe;
   multi-TF `feed.py`; `macro_feed.py` (release-time gate, the macro counterpart
   to `feed.py`); `broker.py` (fills, SL/TP, MAE/MFE, trade log); `costs.py`
@@ -190,7 +206,13 @@ written to disk; the engine never needs the dashboard.
    that close). `MacroFeed.upcoming()` may look at the *schedule* ahead — that is
    genuinely public — but **masks `actual` to NaN**; without that masking,
    "avoid trading into NFP" silently becomes "trade on NFP before it prints".
-   Guarded by `tests/test_macro_feed.py`.
+   **Both views index `release_time`, never `event_time`**, and cut the same
+   ordering at the same cursor, so they partition the universe with no gap. For
+   calendar rows the two columns are equal and the choice is invisible; for COT
+   (dated Tuesday, published Friday 15:30 ET) an event-time forward view answers
+   about the wrong instant in both directions — it fires a news blackout on the
+   Monday and none at all when the report actually prints. Guarded by
+   `tests/test_macro_feed.py` and `tests/test_macro_feed_partition.py`.
 3. **Worst-case fills**: signals fill at the NEXT candle's open; when one candle
    spans both SL and TP, SL fills first. Guarded by `tests/test_broker.py`.
 4. **Known-answer self-test**: `tests/test_selftest_ma_cross.py` asserts hand-
@@ -260,6 +282,11 @@ written to disk; the engine never needs the dashboard.
   keeps a running `_realized_pnl` rather than re-summing `trades` in
   `closed_equity`, because the loop reads it every bar: at D1 that quadratic was
   invisible, at M1 (4.4M bars) it was 35% of runtime and grew without bound.
+  `MacroFeed` caches one filtered frame per distinct filter and returns `iloc`
+  slices of it, for the same reason. `tests/test_engine_scaling.py` is the
+  standing guard: it runs the loop at two sizes an octave apart and compares
+  cost **per bar**. No correctness test can catch this class — the answers stay
+  right, the run just never finishes.
 - A strategy opts into macro by DECLARING its universe, exactly like `timeframes`;
   the runner loads that and only that, then records it on the run:
 
@@ -279,6 +306,27 @@ written to disk; the engine never needs the dashboard.
   `ctx.macro()` on a strategy that did not set `uses_macro` raises rather than
   returning an empty frame — a silent empty would make a broken strategy merely
   look unprofitable.
+- **The macro importer aborts rather than lose rows quietly.** Three cases, all
+  of which previously looked like a successful import: every requested source
+  collecting nothing (the merge with the existing store makes a no-op
+  indistinguishable from a refresh), rows sharing a dedup key but carrying
+  DIFFERENT values (one gets destroyed), and a calendar whose `event_ts_utc` has
+  been re-keyed by a new export (a merge would add ~132k rows rather than update
+  them). Each has an explicit flag. Byte-identical duplicates stay silent — they
+  lose nothing, and re-importing the same export produces them by design.
+- `merge()` sorts with **`kind="stable"`**, and that is load-bearing: a revision
+  shares its dedup key and therefore its `release_ts_utc` with the row it
+  replaces, so every revision is a sort TIE, and `keep="last"` only picks the
+  newer row if concat order survives. pandas defaults to quicksort, which
+  resolved them at random (197 stale survivors out of 200 in a direct repro).
+  It hid because numpy uses insertion sort below 16 elements, so every small
+  test passed.
+- **Filters that apply at two layers must agree at both.** `impact` is a
+  calendar concept — COT rows carry a null impact — so filtering it needs
+  `(kind != "calendar") | impact.isin(...)` in `macro/loader.py` AND in
+  `engine/macro_feed.py: _view()`. Fixing only the loader left
+  `ctx.macro(impact="high")` silently returning zero positioning rows to a
+  strategy that had declared and loaded them correctly.
 - CFTC contracts in `config/macro.yaml` are matched **exactly, never by
   substring**, and a renamed contract lists all its historical names. Substring
   matching catches "MICRO GOLD" under "GOLD" and the ICE contract under NYMEX

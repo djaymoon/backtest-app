@@ -1,9 +1,9 @@
 """Provider: MT5 economic calendar (offline).
 
 Pipeline:
-    export_calendar.mq5  (run once inside MT5)  ->  data/macro/raw/*.tsv
-    this provider                               ->  canonical MacroEvents
-    btlab.macro.importer                        ->  data/macro/events.parquet
+    tools/export_calendar.mq5  (run once inside MT5)  ->  data/macro/raw/*.tsv
+    this provider                                     ->  canonical MacroEvents
+    btlab.macro.importer                              ->  data/macro/events.parquet
 
 No network, no optional dependencies, no scraping — this is the workhorse
 source and the only one a backtest genuinely depends on.
@@ -13,8 +13,30 @@ using an IANA zone (config/macro.yaml: broker_timezone), which handles DST
 correctly across the whole history. A single fixed offset would be wrong across
 every summer/winter boundary — and wrong silently.
 
-Calendar releases are scheduled, so release_ts == event_ts: the moment the
-figure is published is the moment it refers to.
+TWO TIMESTAMPS, NOT ONE
+This provider used to set `release_ts == event_ts`, on the reasoning that a
+scheduled release is published at the moment it refers to. That is wrong, and
+the calendar is no more exempt from the layer's two-timestamp discipline than
+COT is: a figure published at 12:30 on 29 April describes a month that ENDED
+weeks earlier.
+
+    event_ts_utc   = `period`      — the start of the interval described
+    release_ts_utc = `server_time` — when the figure became public
+
+Most of the time the distinction is inert, because split filtering and
+`MacroFeed` both key on release time. It stops being inert when one agency
+publishes TWO reference periods at the same instant. The BEA released February
+AND March 2019 PCE together at 2019-04-29 12:30 after the shutdown; Japan's MOF
+publishes two holiday weeks at once. With a single timestamp those rows are
+identical on the importer's dedup key, so one is destroyed — 94 rows in the
+2026-08 export, silently, on every import.
+
+`period` is therefore what disambiguates them, and it needs no change to
+DEDUP_KEYS: the key was always right, the column feeding it was wrong.
+
+An export without `period` still imports — it just warns once and falls back to
+the old equal-timestamps behaviour, so upgrading the code and re-running the
+MQL5 script need not happen in the same sitting.
 """
 
 from __future__ import annotations
@@ -65,16 +87,33 @@ def read_tsv(path: str | Path, server_tz: str) -> list[MacroEvent]:
             "Is this the TSV that export_calendar.mq5 produced?"
         )
 
+    has_period = "period" in df.columns
+    if not has_period:
+        log.warning(
+            "%s: no `period` column — falling back to event_ts == release_ts. "
+            "Two reference periods published at the same instant (BEA's 2019-04-29 "
+            "PCE catch-up, Japan's holiday double-weeks) are indistinguishable "
+            "that way and one will be dropped on the dedup key. Re-run "
+            "tools/export_calendar.mq5 and re-import with --replace.",
+            path,
+        )
+
     events: list[MacroEvent] = []
     skipped = 0
+    no_period = 0
     for _, r in df.iterrows():
-        stamp = r.get("server_time", "").strip()
-        try:
-            local = datetime.strptime(stamp, "%Y.%m.%d %H:%M:%S").replace(tzinfo=tz)
-        except ValueError:
+        release = _parse_stamp(r.get("server_time", ""), tz)
+        if release is None:
             skipped += 1
             continue
-        ts = local.astimezone(UTC)
+        # `period` is the interval the figure DESCRIBES. Some events genuinely
+        # have none (a speech, a holiday), and those legitimately refer to the
+        # instant they happen — so an empty period falls back to the release
+        # time rather than being dropped.
+        event_ts = _parse_stamp(r.get("period", ""), tz) if has_period else None
+        if event_ts is None:
+            no_period += 1
+            event_ts = release
         scope = (r.get("currency") or r.get("country") or "GLOBAL").strip() or "GLOBAL"
         events.append(
             MacroEvent(
@@ -83,21 +122,55 @@ def read_tsv(path: str | Path, server_tz: str) -> list[MacroEvent]:
                 scope=scope,
                 key=(r.get("event_name") or "?").strip() or "?",
                 country=(r.get("country") or "").strip(),
-                event_ts_utc=ts,
-                release_ts_utc=ts,  # scheduled: refers-to instant == public instant
+                event_ts_utc=event_ts,
+                release_ts_utc=release,
                 impact=_IMPACT.get(str(r.get("importance", "")).strip().lower()),
                 actual=parse_number(r.get("actual")),
                 forecast=parse_number(r.get("forecast")),
                 previous=parse_number(r.get("previous")),
-                payload={},
+                payload=_payload(r),
             )
         )
 
     if not events:
         raise ValueError(f"{path}: no parseable rows found")
-    log.info("mt5_calendar: parsed %d rows, skipped %d (tz %s -> UTC)",
-             len(events), skipped, server_tz)
+    log.info("mt5_calendar: parsed %d rows, skipped %d, no period %d (tz %s -> UTC)",
+             len(events), skipped, no_period, server_tz)
     return events
+
+
+def _parse_stamp(raw, tz) -> datetime | None:
+    """MT5 stamp in server time -> UTC, or None if absent/unparseable."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, "%Y.%m.%d %H:%M:%S").replace(tzinfo=tz).astimezone(UTC)
+    except ValueError:
+        pass
+    # the export writes a date-only period for events with no intraday period
+    try:
+        return datetime.strptime(text, "%Y.%m.%d").replace(tzinfo=tz).astimezone(UTC)
+    except ValueError:
+        return None
+
+
+# Columns the newer export carries that have no home in the canonical schema.
+# They ride along in `payload` rather than being discarded: `revision` and
+# `revised_previous` are what a future session would need to tell an original
+# print from a restatement, and `time_mode` says whether the release clock is
+# fixed at all — a tentative event's release_ts is an estimate, and a blackout
+# rule built on one should be able to know that.
+_PAYLOAD_COLUMNS = ("revision", "revised_previous", "time_mode", "event_id", "value_id")
+
+
+def _payload(row) -> dict:
+    out = {}
+    for col in _PAYLOAD_COLUMNS:
+        value = str(row.get(col, "") or "").strip()
+        if value:
+            out[col] = value
+    return out
 
 
 def fetch(config: dict, raw_dir: Path) -> list[MacroEvent]:

@@ -8,11 +8,15 @@
     "mt5_calendar": 132283,
     "cftc_cot": 4592
   },
+  "collected_by_source": {
+    "mt5_calendar": 132377,
+    "cftc_cot": 4592
+  },
   "event_start": "2014-01-01 22:10:00+00:00",
   "event_end": "2026-12-30 19:00:00+00:00",
   "release_start": "2014-01-01 22:10:00+00:00",
   "release_end": "2026-12-30 19:00:00+00:00",
   "broker_timezone": "Etc/UTC",
-  "imported_at": "2026-08-01T19:18:39",
-  "sha256": "f36b824d7b6ea46b441632b85dad5db2df90ec68cbca5cf7eb86bfe599987018"
+  "imported_at": "2026-08-03T07:03:50",
+  "sha256": "20c566d28e9a584c179936f46426a0bcefcc87aeb25a23bebef077b15afa5892"
 }

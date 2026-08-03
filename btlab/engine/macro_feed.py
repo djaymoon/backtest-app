@@ -10,17 +10,37 @@ Two distinct questions a strategy may ask, and only two:
     released(i)   what has ALREADY BEEN PUBLISHED as of entry candle i's close.
                   Full rows, actual values included.
 
-    upcoming(i)   what is SCHEDULED ahead of entry candle i's close. The
-                  schedule is genuinely public in advance — everyone knows NFP
-                  lands at 13:30 on Friday — so this is not look-ahead. But the
-                  NUMBER is not public, so `actual` is masked to NaN on every
-                  row this returns. That masking is the entire safety property
-                  of this method: without it, "avoid trading into NFP" quietly
-                  becomes "trade on NFP before it prints".
+    upcoming(i)   what is SCHEDULED TO BE PUBLISHED ahead of entry candle i's
+                  close. The schedule is genuinely public in advance — everyone
+                  knows NFP lands at 13:30 on Friday — so this is not
+                  look-ahead. But the NUMBER is not public, so `actual` is
+                  masked to NaN on every row this returns. That masking is the
+                  entire safety property of this method: without it, "avoid
+                  trading into NFP" quietly becomes "trade on NFP before it
+                  prints".
 
 `forecast` and `previous` are NOT masked on upcoming events: consensus forecasts
 are published ahead of the release and the previous print is history. Only
 `actual` is unknowable in advance.
+
+BOTH VIEWS ARE INDEXED ON release_time, NEVER event_time
+This is the whole reason the layer carries two timestamps, and the forward view
+needs it just as much as the backward one. A calendar release has
+event_time == release_time, so for that source the choice is invisible — which
+is exactly how indexing the schedule on event_time survived. COT does not: a
+report is DATED Tuesday 00:00 and PUBLISHED the following Friday 15:30 ET. Ask
+"what prints in the next 4 hours?" against event_time and you are told about
+Monday evening, four days after the only instant that matters and three days
+before the number actually hits the tape. A GBP-declaring strategy with a news
+blackout would then sit out Monday 20:00-24:00 every week and trade straight
+through the real Friday release, forever, with nothing raising.
+
+Indexing both views on release_time also makes the partition structural rather
+than a coincidence of two comparison operators: released(i) is the rows before
+the release cursor, upcoming(i) the rows from that same cursor forward. No row
+can fall in the gap between them, whatever the source's event/release lag.
+`event_time` stays on every returned row, so a strategy can still read WHICH
+period a figure describes — it just cannot be used to decide when it was known.
 
 STRICTLY-BEFORE SEMANTICS
 An event is treated as released at candle i only if release_time < clock(i),
@@ -52,16 +72,16 @@ class MacroFeed:
 
         self._entry_closes = np.asarray(feed.entry_closes)
 
-        # Released view: sorted by release_time. `side="left"` gives, for each
-        # candle, the count of events strictly before the clock (see docstring).
+        # ONE ordering, by release_time, serving both directions. `side="left"`
+        # gives, for each candle, the count of events strictly before the clock
+        # (see docstring) — which is simultaneously the end of the released view
+        # and the start of the upcoming one, so the two partition the universe
+        # by construction rather than by two operators agreeing.
         self._by_release = events.sort_values("release_time").reset_index(drop=True)
-        release_times = self._by_release["release_time"].to_numpy()
-        self._released_counts = np.searchsorted(release_times, self._entry_closes, side="left")
-
-        # Scheduled view: sorted by event_time, for looking forward.
-        self._by_event = events.sort_values("event_time").reset_index(drop=True)
-        self._event_times = self._by_event["event_time"].to_numpy()
-        self._ahead_starts = np.searchsorted(self._event_times, self._entry_closes, side="left")
+        self._release_times = self._by_release["release_time"].to_numpy()
+        self._released_counts = np.searchsorted(
+            self._release_times, self._entry_closes, side="left"
+        )
 
         # released() is called once or twice per bar for the whole run, so the
         # filter must not cost O(events) each time. For a given filter we cache
@@ -76,8 +96,12 @@ class MacroFeed:
         # M1 split and invisible at the 3.8k bars of D1 this was first written
         # against. The iloc slice is flat in k (~75us) because it does not copy.
         # This mirrors Feed.visible(), which slices its cached frame the same way.
+        #
+        # upcoming() and next_release() answer from this same cache: with one
+        # ordering there is one set of positions to maintain, and the forward
+        # window is a rank slice of the same frame instead of a per-call
+        # boolean filter over the whole forward tail.
         self._view_cache: dict[tuple, tuple[pd.DataFrame, np.ndarray]] = {}
-        self._event_positions_cache: dict[tuple, np.ndarray] = {}
 
     def __len__(self) -> int:
         return len(self._by_release)
@@ -103,24 +127,37 @@ class MacroFeed:
 
     def upcoming(self, i: int, within: pd.Timedelta, *, scope=None, impact=None,
                  kind=None) -> pd.DataFrame:
-        """Events SCHEDULED in [clock, clock + within]. `actual` is masked.
+        """Events due to be PUBLISHED in [clock, clock + within]. `actual` is masked.
 
         Use for release-avoidance filters: "is a high-impact USD print due in
         the next 4 hours?" — a question answerable in advance in real trading.
+        The window is measured on release_time, because publication is the
+        instant a strategy is trying to stay out of the way of; for COT that is
+        the Friday, not the Tuesday the report is dated (see module docstring).
 
         The window is inclusive at the clock, which dovetails exactly with
-        released()'s strict <: an event landing precisely on the clock is not
-        yet released but IS upcoming. So the two views partition every event
-        with neither a gap nor a double count.
+        released()'s strict <: an event releasing precisely on the clock is not
+        yet released but IS upcoming. Both views cut the same release_time
+        ordering at the same cursor, so they partition every event with neither
+        a gap nor a double count.
+
+        `kind` narrows within the universe the strategy declared; the universe
+        itself was already narrowed by `macro_kinds` at load time (runner.py),
+        so a strategy that declared kinds=["calendar"] can never see COT here.
         """
-        clock = self._clock_of(i)
-        lo = int(self._ahead_starts[i])
+        count = int(self._released_counts[i])
         # np.searchsorted needs a datetime64, not a pandas Timestamp — handed a
         # Timestamp it falls back to an object-array compare and raises.
-        horizon = np.datetime64(clock + pd.Timedelta(within))
-        hi = int(np.searchsorted(self._event_times, horizon, side="right"))
-        window = self._by_event.iloc[lo:hi]
-        window = self._apply_filters(window, scope, impact, kind)
+        horizon = np.datetime64(self._clock_of(i) + pd.Timedelta(within))
+        hi = int(np.searchsorted(self._release_times, horizon, side="right"))
+
+        view, positions = self._view(scope, impact, kind)
+        # positions is sorted and indexes _by_release, so converting the two
+        # absolute bounds into ranks turns the window into a slice of the
+        # cached frame — no filter pass over the forward tail per bar.
+        lo_rank = int(np.searchsorted(positions, count, side="left"))
+        hi_rank = int(np.searchsorted(positions, hi, side="left"))
+        window = view.iloc[lo_rank:hi_rank]
         if window.empty:
             return window
         # the schedule is public; the number is not
@@ -129,21 +166,22 @@ class MacroFeed:
         return masked
 
     def next_release(self, i: int, *, scope=None, impact=None, kind=None):
-        """Time of the next scheduled event, or None. Convenience over upcoming().
+        """Release time of the next scheduled event, or None.
 
-        Filters the SCHEDULE once per distinct filter, not once per bar: the
-        naive form re-filters the whole forward tail on every call, which is
-        O(events) per bar and so the same quadratic that released() used to
-        carry — worse here, since the tail is longest at the start of a run.
+        Answers from the same per-filter cache as released()/upcoming(), not
+        once per bar: the naive form re-filters the whole forward tail on every
+        call, which is O(events) per bar and so the same quadratic released()
+        used to carry — worse here, since the tail is longest at the start of
+        a run.
         """
-        lo = int(self._ahead_starts[i])
-        positions = self._event_positions(scope, impact, kind)
-        # positions index into _by_event (event-time order) and are sorted, so
-        # the first one at or past lo is the next matching scheduled event
-        j = int(np.searchsorted(positions, lo, side="left"))
+        count = int(self._released_counts[i])
+        _, positions = self._view(scope, impact, kind)
+        # positions index into _by_release (release-time order) and are sorted,
+        # so the first one at or past the release cursor is the next one due
+        j = int(np.searchsorted(positions, count, side="left"))
         if j >= len(positions):
             return None
-        return pd.Timestamp(self._event_times[positions[j]])
+        return pd.Timestamp(self._release_times[positions[j]])
 
     # --- internals -----------------------------------------------------------
 
@@ -156,7 +194,8 @@ class MacroFeed:
 
         Both are built once per distinct filter and reused for the rest of the
         run — the positions to locate the release boundary, the frame so that
-        returning rows costs a slice rather than a copy.
+        returning rows costs a slice rather than a copy. Backward and forward
+        views share this, since both read the same release_time ordering.
         """
         key = (_key_of(scope), _key_of(impact), _key_of(kind))
         cached = self._view_cache.get(key)
@@ -166,44 +205,23 @@ class MacroFeed:
             if scope is not None:
                 mask &= frame["scope"].isin(_as_list(scope)).to_numpy()
             if impact is not None:
-                mask &= frame["impact"].isin(_as_list(impact)).to_numpy()
+                # IMPACT IS A CALENDAR CONCEPT, so it may only filter calendar
+                # rows — the same rule, and the same expression, as
+                # btlab/macro/loader.py's impacts filter (see the long comment
+                # there). Positioning carries no impact rating, so an
+                # unconditional isin() drops 100% of COT: a strategy declaring
+                # macro_impacts=["high"] would load its COT rows correctly and
+                # then lose every one of them the moment it called
+                # ctx.macro(impact="high"). Both layers filter, so both need it.
+                mask &= (
+                    (frame["kind"] != "calendar") | frame["impact"].isin(_as_list(impact))
+                ).to_numpy()
             if kind is not None:
                 mask &= frame["kind"].isin(_as_list(kind)).to_numpy()
             positions = np.flatnonzero(mask)
             cached = (frame.take(positions), positions)
             self._view_cache[key] = cached
         return cached
-
-    def _event_positions(self, scope, impact, kind) -> np.ndarray:
-        """The _view() equivalent for the schedule, ordered by event_time.
-
-        Only positions are needed here — next_release() reads a single
-        timestamp, so there is nothing to slice a frame for.
-        """
-        key = (_key_of(scope), _key_of(impact), _key_of(kind))
-        cached = self._event_positions_cache.get(key)
-        if cached is None:
-            frame = self._by_event
-            mask = np.ones(len(frame), dtype=bool)
-            if scope is not None:
-                mask &= frame["scope"].isin(_as_list(scope)).to_numpy()
-            if impact is not None:
-                mask &= frame["impact"].isin(_as_list(impact)).to_numpy()
-            if kind is not None:
-                mask &= frame["kind"].isin(_as_list(kind)).to_numpy()
-            cached = np.flatnonzero(mask)
-            self._event_positions_cache[key] = cached
-        return cached
-
-    @staticmethod
-    def _apply_filters(frame: pd.DataFrame, scope, impact, kind) -> pd.DataFrame:
-        if scope is not None:
-            frame = frame[frame["scope"].isin(_as_list(scope))]
-        if impact is not None:
-            frame = frame[frame["impact"].isin(_as_list(impact))]
-        if kind is not None:
-            frame = frame[frame["kind"].isin(_as_list(kind))]
-        return frame
 
 
 def _as_list(value) -> list:

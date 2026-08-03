@@ -91,15 +91,34 @@ def events_from_frame(df: pd.DataFrame, contracts: dict[str, str]) -> list[Macro
         log.warning("COT: columns not recognised (got %s)", list(df.columns)[:6])
         return []
 
-    # 'commercial' is a substring of 'noncommercial', so the commercial columns
-    # MUST exclude 'noncommercial' or they quietly read the speculative numbers
-    # instead — the two series move opposite ways, so the bug inverts the signal.
+    # Two independent ways to grab the wrong series here, both silent:
+    #
+    # 1. 'commercial' is a substring of 'noncommercial', so the commercial
+    #    columns MUST exclude 'noncommercial' or they quietly read the
+    #    speculative numbers instead — the two move opposite ways, so the bug
+    #    inverts the signal.
+    # 2. Every column exists three times, suffixed (All), (Old) and (Other) —
+    #    the whole market, and its old-crop/other-crop split. Those are
+    #    different series, not different formats. Matching on the fragment alone
+    #    returns whichever comes first in the file, which is (All) today purely
+    #    because of column order. Pin it: a reordered export must not silently
+    #    reinterpret twelve years of positioning as one crop year.
+    #
+    # check_zero_sum() below is the backstop for both — a wrong pick breaks the
+    # accounting identity on essentially every row.
     cols = {
-        "nc_long": _pick(df.columns, ["noncommercial positions-long"]),
-        "nc_short": _pick(df.columns, ["noncommercial positions-short"]),
-        "c_long": _pick(df.columns, ["commercial positions-long"], exclude=("noncommercial",)),
-        "c_short": _pick(df.columns, ["commercial positions-short"], exclude=("noncommercial",)),
-        "oi": _pick(df.columns, ["open interest"]),
+        "nc_long": _pick(df.columns, ["noncommercial positions-long", "(all)"]),
+        "nc_short": _pick(df.columns, ["noncommercial positions-short", "(all)"]),
+        "c_long": _pick(df.columns, ["commercial positions-long", "(all)"],
+                        exclude=("noncommercial",)),
+        "c_short": _pick(df.columns, ["commercial positions-short", "(all)"],
+                         exclude=("noncommercial",)),
+        # "nonreportable" is not a substring of "total reportable", so these are
+        # unambiguous; the (all) pin is for the crop-year reason above.
+        "nr_long": _pick(df.columns, ["nonreportable positions-long", "(all)"]),
+        "nr_short": _pick(df.columns, ["nonreportable positions-short", "(all)"]),
+        "oi": _pick(df.columns, ["open interest", "(all)"],
+                    exclude=("change in", "% of")),
     }
     report_dates = pd.to_datetime(df[date_col], errors="coerce").dt.date
 
@@ -124,6 +143,11 @@ def events_from_frame(df: pd.DataFrame, contracts: dict[str, str]) -> list[Macro
                 nc_short = _value(row, cols["nc_short"])
                 c_long = _value(row, cols["c_long"])
                 c_short = _value(row, cols["c_short"])
+                nr_long = _value(row, cols["nr_long"])
+                nr_short = _value(row, cols["nr_short"])
+                nr_net, nr_derived = _nonreportable_net(
+                    nr_long, nr_short, _sub(nc_long, nc_short), _sub(c_long, c_short)
+                )
                 events.append(
                     MacroEvent(
                         source="cftc_cot",
@@ -144,11 +168,126 @@ def events_from_frame(df: pd.DataFrame, contracts: dict[str, str]) -> list[Macro
                             "comm_net": _sub(c_long, c_short),
                             "comm_long": c_long,
                             "comm_short": c_short,
+                            # The third leg. Small traders are the counterparty
+                            # that closes the book, so without them "commercials
+                            # are short" has no denominator — reportable
+                            # positioning alone cannot say who is on the other
+                            # side. Recorded even when the source file omits the
+                            # columns, because the identity below determines it.
+                            "nonrept_net": nr_net,
+                            "nonrept_long": nr_long,
+                            "nonrept_short": nr_short,
+                            "nonrept_derived": nr_derived,
                             "open_interest": _value(row, cols["oi"]),
                         },
                     )
                 )
+    check_zero_sum(events)
     return events
+
+
+def _nonreportable_net(nr_long, nr_short, nc_net, comm_net) -> tuple[Optional[float], bool]:
+    """Small-trader net position, and whether it had to be derived.
+
+    Prefer the reported columns. When they are absent, fall back to the
+    accounting identity — every contract has a long and a short side, and the
+    three trader categories are exhaustive, so:
+
+        noncommercial_net + commercial_net + nonreportable_net == 0
+
+    (Noncommercial SPREADING is long and short in equal size, so it nets to zero
+    and drops out; that is why the identity holds on nets but not on either side
+    alone.) The flag is stored rather than assumed because a derived value
+    carries no independent information — it cannot corroborate the other two
+    legs, and a reader computing a positioning extreme should know whether it is
+    looking at a measured series or at arithmetic.
+    """
+    if nr_long is not None and nr_short is not None:
+        return nr_long - nr_short, False
+    if nc_net is None or comm_net is None:
+        return None, False
+    return -(nc_net + comm_net), True
+
+
+# CFTC publishes whole contracts, and the three legs are rounded independently,
+# so the identity lands within a couple of contracts rather than exactly on zero
+# (measured across 2014-2026: max deviation 2, ~0.5% of rows non-zero). Ten is
+# generous slack for that and still nowhere near a mis-picked column, which puts
+# the deviation in the thousands on essentially every row.
+ZERO_SUM_TOLERANCE = 10.0
+ZERO_SUM_MAX_VIOLATION_RATE = 0.01
+
+
+def check_zero_sum(events: list[MacroEvent]) -> None:
+    """Validate noncomm + comm + nonreportable == 0 across parsed events.
+
+    This is the parse check the column-picking above cannot do for itself. Every
+    way of grabbing the wrong series — commercial matched under noncommercial,
+    an (Old)/(Other) crop-year column matched under (All), a long column matched
+    under short — produces numbers that are individually plausible, monotonic
+    and correctly dated. Nothing about the row looks wrong. But the categories
+    are exhaustive, so the wrong series breaks the accounting identity, and it
+    breaks it on nearly every row at a magnitude rounding cannot explain.
+
+    A handful of violations is the source's own rounding and only warns. A
+    systematic failure raises, because the alternative is a positioning series
+    that silently describes a different set of traders than its column names
+    claim — and a strategy reading "commercials are net short" off it would be
+    trading the opposite of what it thinks.
+    """
+    checked = violations = 0
+    worst = 0.0
+    for e in events:
+        p = e.payload
+        if p.get("nonrept_derived", True):
+            continue  # derived from the identity — checking it is circular
+        legs = (p.get("noncomm_net"), p.get("comm_net"), p.get("nonrept_net"))
+        if any(v is None for v in legs):
+            continue
+        checked += 1
+        deviation = abs(sum(legs))
+        worst = max(worst, deviation)
+        if deviation > ZERO_SUM_TOLERANCE:
+            violations += 1
+
+    if not checked:
+        if events:
+            # The check just disabled itself. Every row took the derived path,
+            # which means the nonreportable columns were not found at all — and
+            # a CFTC column rename does exactly that: it silences this guard in
+            # the same instant it introduces the mis-parse the guard exists to
+            # catch. Real annual files always carry the columns, so at import
+            # time this is never legitimate; a minimal hand-built test frame is
+            # the only honest way to reach it, which is why it warns instead of
+            # raising. btlab/macro/verify.py asserts the stronger condition
+            # against the real store.
+            log.warning(
+                "COT: zero-sum identity check is INACTIVE — none of %d events "
+                "carried reported nonreportable columns, so every row fell back "
+                "to deriving the third leg from the identity itself. If this is "
+                "a real CFTC import, the column names have changed; check "
+                "events_from_frame()'s picks before trusting the positioning.",
+                len(events),
+            )
+        return
+    rate = violations / checked
+    if rate > ZERO_SUM_MAX_VIOLATION_RATE:
+        raise ValueError(
+            f"COT zero-sum identity failed on {violations}/{checked} rows "
+            f"({100 * rate:.1f}%, worst deviation {worst:,.0f} contracts). "
+            "noncommercial + commercial + nonreportable net positions must sum "
+            "to zero; a systematic failure means the column picking in "
+            "events_from_frame() has latched onto the wrong series (commercial "
+            "read as noncommercial, or an (Old)/(Other) crop-year column read "
+            "as (All)). Refusing to import positioning data that does not "
+            "describe the traders its column names claim."
+        )
+    if violations:
+        log.warning(
+            "COT: %d/%d rows miss the zero-sum identity by more than %g contracts "
+            "(worst %g) — within the source's own rounding, continuing",
+            violations, checked, ZERO_SUM_TOLERANCE, worst,
+        )
 
 
 def fetch(config: dict, raw_dir: Path) -> list[MacroEvent]:

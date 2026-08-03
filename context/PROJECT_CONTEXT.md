@@ -1,6 +1,6 @@
 # Backtest Lab — Project Context
 
-**Last updated: 2026-08-01**
+**Last updated: 2026-08-03**
 
 The living record of this project: what was decided, what exists, and what is
 next. Copy this whole file into the Claude chat project to re-sync it.
@@ -126,11 +126,18 @@ The economic calendar was planned as v2 and has been **built**, deliberately as
 a mirror of the data layer rather than as a bolt-on:
 
 ```
-data/macro/raw/*.tsv  ->  btlab/macro/importer.py (+ providers/)
+tools/export_calendar.mq5 (inside MT5)
+                      ->  data/macro/raw/*.tsv
+                      ->  btlab/macro/importer.py (+ providers/)
                       ->  data/macro/events.parquet   (one canonical store)
                       ->  btlab/macro/loader.py       (split-aware)
                       ->  btlab/engine/macro_feed.py  (release-time gate)
 ```
+
+Stage one lives in the repo because it once did not, and that cost data: the
+export wrote no reference period, so the calendar had to assume
+`event_ts == release_ts`, and fixing it meant changing a file under nobody's
+version control. See "the calendar's two timestamps" below.
 
 **Providers run at import time only.** A backtest reads a frozen parquet and
 never touches the network. Two providers exist: `mt5_calendar` (offline TSV
@@ -149,6 +156,13 @@ exactly where look-ahead bias lives. Consequences baked into the code:
 - `MacroFeed.upcoming()` may see the *schedule* ahead — genuinely public — but
   **masks `actual` to NaN**. Without that, "avoid trading into NFP" silently
   becomes "trade on NFP before it prints".
+- **Both views index `release_time`, never `event_time`**, and cut the same
+  ordering at the same cursor, so they partition the universe with no gap. Fixed
+  2026-08-03: the forward view used to index `event_time`, which is identical
+  for calendar rows and three days wrong for COT — a GBP news blackout fired
+  Monday evening (the report's Tuesday date) and slept through the actual Friday
+  20:30 publication, while the report itself was invisible in *both* views for
+  the three days in between.
 
 **One timezone bridge.** Candles are tz-naive broker time; macro is tz-aware
 UTC; `btlab/macro/loader.py` is the only place they meet. `broker_timezone` in
@@ -184,6 +198,80 @@ catches "MICRO GOLD" under "GOLD" and the ICE contract under NYMEX WTI; those
 collide on the dedup key and silently overwrite each other. A renamed contract
 therefore lists all its historical names (NYMEX light sweet crude → WTI-PHYSICAL,
 Feb 2022) — otherwise the series just stops.
+
+**COT records all three trader categories, and the identity checks the parse.**
+`noncommercial_net + commercial_net + nonreportable_net == 0` (spreading is long
+and short in equal size, so it drops out). The small-trader leg is read from the
+file when present and derived from the identity otherwise, flagged either way.
+The check exists because every way of grabbing the wrong series — commercial
+matched under noncommercial, or an `(Old)`/`(Other)` crop-year column matched
+under `(All)` — yields numbers that are individually plausible and correctly
+dated, and breaks nothing except this identity. Real CFTC files miss zero by at
+most 2 contracts (their own rounding); a mis-picked column misses by thousands.
+
+**The calendar's two timestamps are both real.** `event_ts_utc` is MT5's
+`period` — the interval the figure describes — and `release_ts_utc` is when it
+printed. The provider used to set them equal, reasoning that a scheduled release
+refers to the moment it publishes. That is false whenever an agency publishes
+two reference periods at once: the BEA released February *and* March 2019 PCE
+together at 2019-04-29 12:30 after the shutdown, and Japan's MOF publishes two
+holiday weeks at once. Those rows then shared a dedup key and one was destroyed
+— 94 rows, on every import, silently. Identified because in 61 of the 90
+colliding pairs one row's `previous` was literally the other's `actual`.
+`DEDUP_KEYS` never changed: the key was always right, the column feeding it was
+wrong.
+
+**Filters that apply at two layers must agree at both.** `impact` is a calendar
+concept and COT rows carry a null one, so it needs
+`(kind != "calendar") | impact.isin(...)` in `macro/loader.py` **and** in
+`engine/macro_feed.py: _view()`. Fixing only the loader (2026-08-01) left
+`ctx.macro(impact="high")` returning zero positioning rows to a strategy that
+had declared and loaded them correctly — 685 calendar + 469 COT loaded, 262 + 0
+returned.
+
+**The merge sorts with `kind="stable"`, and that is load-bearing.** A revision
+shares its dedup key with the row it replaces, so it shares `release_ts_utc` —
+every revision is a sort tie, and `drop_duplicates(keep="last")` only picks the
+newer row if concat order survives the sort. pandas defaults to quicksort, which
+does not preserve ties: measured 2026-08-03, that resolved revisions at random
+(197 stale survivors out of 200 in a direct repro) for the whole life of the
+layer. It hid because numpy uses insertion sort below 16 elements, so every
+small test passed.
+
+**The importer aborts rather than lose rows quietly — three guards.** All three
+cases previously looked like a successful import:
+
+- **a requested source collected nothing** (`--allow-skipped-sources`).
+  Providers warn-and-skip rather than raise, and the merge is a union with the
+  store on disk, so an all-skips run rewrote the old store unchanged and printed
+  a success summary whose per-source counts came from the *merged* store, not
+  from what was fetched.
+- **rows share a dedup key but carry different values** (`--allow-collisions`).
+  One gets destroyed. Byte-identical duplicates stay silent — they lose nothing,
+  and re-importing the same export produces them by design.
+- **the calendar's `event_ts_utc` has been re-keyed** by an export that gained
+  `period`. Every calendar dedup key changes, so a merge ADDS ~132k rows rather
+  than updating them and the only symptom is a doubled store. Detected from the
+  data itself (old rows all satisfy `event_ts == release_ts`, new ones do not)
+  rather than left to `--replace` being remembered.
+
+**`verify.py` runs six checks**, two of them new. Check 5, series chain
+integrity, asserts `previous[N] == actual[N-1]` within each series — a collapsed
+dedup key breaks that chain and leaves no other trace, and unlike check 3 it
+needs only the STORE, not a raw TSV that may no longer exist. Check 6 asserts
+COT rows carry a *reported* nonreportable leg, because a derived one means the
+CFTC columns were not found, which silently disables the zero-sum check in the
+same instant it introduces the mis-parse that check exists to catch.
+
+**A recurring failure mode, named.** Four bugs found on 2026-08-03 were the same
+shape: a representation too coarse to hold a distinction the data actually
+makes. A test fixture where `event_time == release_time` (so it could not
+express the thing it guarded); a substring match that could not separate `(All)`
+from `(Old)`/`(Other)`; a sort key that revisions tie on; a dedup key holding
+only the release instant. Nothing raises in any of them, because every
+individual row is perfect. Worth checking for deliberately when adding anything
+to this layer — and it applies directly to hand-marked fixtures for
+`docs/definitions.md`.
 
 ---
 
@@ -231,9 +319,10 @@ construction — in that order.
 | Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
 | Concepts | `btlab/concepts/` | 🚫 blocked — waiting on `docs/definitions.md` |
 
-**Tests:** ✅ **183 passed** (`python -m pytest tests -q`, ~21s). Was 127 two
-syncs ago; `test_resample.py` (13) and `test_dukascopy.py` (25) took it to 165,
-and the macro COT/perf/dashboard work added 18 more. Dashboard tests use
+**Tests:** ✅ **326 passed** (`python -m pytest tests -q`). Was 127 four
+syncs ago; `test_resample.py` and `test_dukascopy.py` took it to 165, the macro
+COT/perf/dashboard work to 183, and the measured-spread cost model and its
+follow-ups the rest. Dashboard tests use
 `nicegui.testing.User`, which actually executes `dashboard/app.py` per test —
 real render/exception coverage, not an HTTP-200 check.
 
@@ -306,6 +395,11 @@ real render/exception coverage, not an HTTP-200 check.
   scope, latest report each), per-scope weekly histories once the filter narrows
   to ≤2 scopes, a `kind` filter and column, and coverage indexed on
   (scope, kind) so a dual-kind scope like GBP shows both series separately.
+  There is deliberately **no Source filter** — source and kind partition the
+  store identically (`mt5_calendar`↔`calendar`, `cftc_cot`↔`cot`), and kind is
+  the one that survives because it is what a strategy declares via
+  `macro_kinds`. Source is a computed provenance line under COVERAGE, so it
+  starts carrying information again the day a kind gains a second feed.
 - **Version control:** ✅ git initialized — `7dfcc6c "Initial commit: backtest
   lab with macro layer"`.
 
@@ -390,6 +484,22 @@ The critical path is still **yours, not the code's**.
    exports (273.8 MB each) and `M1.parquet` (124.8 MB) exceed GitHub's 100 MB
    per-file limit and are now excluded; H1-and-up stay tracked.
 5. **Remove `dashboard_streamlit_backup/`** once NiceGUI is confirmed good.
+6. ~~Re-import the macro store~~ ✅ **done 2026-08-03.** 4,592/4,592 COT rows
+   carry `nonrept_*`, zero-sum identity exact on every row, two consecutive runs
+   produce an identical sha256.
+7. **Re-run `tools/export_calendar.mq5` inside MT5** — the one remaining step,
+   and it cannot run from Python. Drop the TSV in `data/macro/raw/`, then
+   `python -m btlab.macro.importer --replace`. Inspect the header and a few rows
+   first: the script is untested by construction. Until it is done the importer
+   **aborts** on the 90 collisions (intentional; `--allow-collisions` overrides).
+   Acceptance: `verify.py` check 5's break rate falls toward zero, the
+   `2019-04-29 12:30` PCE cluster holds both reference months, and the calendar
+   gains ~94 rows.
+7. **The engine's per-bar constant (~380 µs/bar, ~20 min for a full M1 pass).**
+   Not a quadratic — that was swept clean and is now guarded by
+   `tests/test_engine_scaling.py` — just pandas scalar-access overhead: 69% in
+   the strategy's own `.mean()` calls, 20% in `Feed.entry_bar()` returning a
+   pandas row per bar. Worth attacking before real M1 strategy work.
 
 After definitions: first real strategy end to end, following the definitions doc
 exactly, killed rather than tuned if it fails validation.

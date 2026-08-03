@@ -6,7 +6,13 @@ import pandas as pd
 import pytest
 
 from btlab.macro.events import MacroEvent, to_frame
-from btlab.macro.importer import merge
+from btlab.macro.importer import (
+    check_collisions,
+    check_rekeyed_calendar,
+    combine,
+    import_macro,
+    merge,
+)
 from btlab.macro.providers import cot, mt5_calendar
 from tests.conftest import write_macro_tsv
 
@@ -94,6 +100,31 @@ def test_merge_takes_the_revision() -> None:
     assert merged["actual"].iloc[0] == 3.4
 
 
+def test_merge_takes_the_revision_at_store_scale() -> None:
+    """REGRESSION, and the reason the two-row version above was not enough.
+
+    A revision shares its dedup key with the row it replaces, so it also shares
+    release_ts_utc — every revision is a sort TIE. pandas' default quicksort
+    reorders ties arbitrarily, so `keep="last"` was picking between the stale
+    row and its replacement at random, and on a real re-import roughly half the
+    updates were silently dropped.
+
+    It survived every existing test because numpy falls back to insertion sort
+    below 16 elements, which is stable. So this has to be big enough to reach
+    the real sort: 200 rows, all revised, all updates expected to land.
+    """
+    n = 200
+    original = to_frame([_cal(f"event {i}", (2020, 1, 15, 13, 30), actual=1.0)
+                         for i in range(n)])
+    revised = to_frame([_cal(f"event {i}", (2020, 1, 15, 13, 30), actual=2.0)
+                        for i in range(n)])
+
+    merged = merge(revised, original)
+    assert len(merged) == n
+    stale = int((merged["actual"] == 1.0).sum())
+    assert stale == 0, f"{stale}/{n} rows kept the pre-revision value"
+
+
 def test_country_keeps_same_named_eurozone_events_apart() -> None:
     """`scope` is the CURRENCY, so every Eurozone member shares "EUR". Without
     country in the dedup key a German and a French release with the same name
@@ -112,10 +143,155 @@ def test_sources_do_not_overwrite_each_other() -> None:
     assert len(merge(to_frame([a, b]), None)) == 2
 
 
+# --- dedup collisions --------------------------------------------------------
+#
+# The dedup key holds a release INSTANT, not a figure. When one agency publishes
+# two reference periods at the same moment — the BEA's Feb+Mar 2019 PCE after
+# the shutdown, Japan's MOF holiday double-weeks — the rows are one key and one
+# is destroyed. 94 rows in the 2026-08 export, on every import, silently.
+
+def _period_pair():
+    """Two consecutive reference periods published at the same instant: one
+    row's `previous` IS the other's `actual`, which is the fingerprint."""
+    a = _cal("Personal Income m/m", (2019, 4, 29, 12, 30), actual=1.0)
+    b = _cal("Personal Income m/m", (2019, 4, 29, 12, 30), actual=-0.1)
+    b.previous = 1.0
+    return to_frame([a, b])
+
+
+def test_differing_collision_aborts_the_import() -> None:
+    with pytest.raises(SystemExit, match="DIFFERENT values"):
+        check_collisions(combine(_period_pair(), None), allow=False)
+
+
+def test_identical_duplicates_are_not_a_collision() -> None:
+    """Re-importing the same export produces these by design; collapsing them
+    loses nothing, so they must stay silent or the abort cries wolf every run."""
+    one = to_frame([_cal("CPI m/m", (2020, 1, 15, 13, 30))])
+    check_collisions(combine(one, one), allow=False)  # must not raise
+
+
+def test_collisions_can_be_accepted_explicitly() -> None:
+    check_collisions(combine(_period_pair(), None), allow=True)  # must not raise
+
+
+def test_period_column_separates_simultaneous_releases(tmp_path) -> None:
+    """The actual fix. Same release instant, different reference period, so the
+    dedup key differs and BOTH rows survive — with no change to DEDUP_KEYS."""
+    tsv = tmp_path / "cal.tsv"
+    tsv.write_text(
+        "server_time\tperiod\tcurrency\tcountry\timportance\tactual\tforecast\tprevious\tevent_name\n"
+        "2019.04.29 12:30:00\t2019.02.01 00:00:00\tUSD\tUS\tlow\t1.0\t\t0.2\tPersonal Income m/m\n"
+        "2019.04.29 12:30:00\t2019.03.01 00:00:00\tUSD\tUS\tlow\t-0.1\t\t1.0\tPersonal Income m/m\n",
+        encoding="utf-8",
+    )
+    events = mt5_calendar.read_tsv(tsv, "Etc/UTC")
+    assert len(events) == 2
+    # both refer to a period that ENDED before publication, and share an instant
+    assert {e.event_ts_utc.month for e in events} == {2, 3}
+    assert len({e.release_ts_utc for e in events}) == 1
+    merged = merge(to_frame(events), None)
+    assert len(merged) == 2, "the two reference periods still collapsed"
+    check_collisions(combine(to_frame(events), None), allow=False)  # no collision left
+
+
+def test_export_without_period_still_imports(tmp_path, caplog) -> None:
+    """Upgrading the code and re-running the MQL5 script need not be the same
+    sitting — the old 8-column export must keep working, loudly."""
+    tsv = tmp_path / "cal.tsv"
+    write_macro_tsv(tsv, [
+        ("2020.01.15 13:30:00", "USD", "US", "high", "3.2", "3.1", "3.0", "CPI m/m"),
+    ])
+    (event,) = mt5_calendar.read_tsv(tsv, "Etc/UTC")
+    assert event.event_ts_utc == event.release_ts_utc      # the old behaviour
+    assert "period" in caplog.text and "--replace" in caplog.text
+
+
+def test_rekeyed_calendar_refuses_to_merge() -> None:
+    """event_ts_utc is part of the dedup key, so adding `period` changes EVERY
+    calendar key. A merge would add ~132k rows rather than update them, and the
+    only symptom is a store that doubled."""
+    old = to_frame([_cal(f"e{i}", (2020, 1, 15, 13, 30)) for i in range(20)])
+    new = old.copy()
+    new["event_ts_utc"] = pd.Timestamp("2019-12-01", tz=UTC)  # now the period start
+
+    with pytest.raises(SystemExit, match="--replace"):
+        check_rekeyed_calendar(new, old)
+
+
+def test_rekey_check_ignores_a_store_with_no_calendar_rows() -> None:
+    cot = to_frame([MacroEvent(source="cftc_cot", kind="cot", scope="XAU", key="GOLD",
+                               country="US",
+                               event_ts_utc=datetime(2020, 1, 7, tzinfo=UTC),
+                               release_ts_utc=datetime(2020, 1, 10, 20, 30, tzinfo=UTC))])
+    check_rekeyed_calendar(cot, cot)  # must not raise
+
+
+# --- the all-skips path ------------------------------------------------------
+#
+# Every provider warns-and-returns-[] rather than raising, so that one bad
+# source cannot kill the whole import. But the merge is a union with the store
+# already on disk, so when nothing is collected the merged frame is the OLD
+# STORE, which is not empty — the import rewrites it unchanged and prints its
+# usual success summary. The store then silently stays frozen at whatever it
+# held before, and every macro-aware backtest afterwards reads stale data.
+
+def _skip_config():
+    """Config whose sources all have their preconditions missing: no *.tsv in
+    the raw dir, and no cot_contracts declared."""
+    return {"broker_timezone": "Etc/UTC", "sources": ["mt5_calendar", "cftc_cot"],
+            "cot_contracts": {}}
+
+
+def test_all_sources_skipping_fails_instead_of_rewriting_the_store(tmp_path) -> None:
+    raw, store = tmp_path / "raw", tmp_path / "events.parquet"
+    raw.mkdir()
+
+    # a store already exists, which is what makes the failure look like success
+    to_frame([_cal("CPI m/m", (2020, 1, 15, 13, 30))]).to_parquet(store, index=False)
+    before = store.read_bytes()
+
+    with pytest.raises(SystemExit, match="collected 0 events"):
+        import_macro(config=_skip_config(), raw_dir=raw, store=store)
+
+    assert store.read_bytes() == before, "the store was rewritten despite the abort"
+
+
+def test_a_single_skipped_source_is_also_an_error(tmp_path) -> None:
+    """The dangerous shape in practice: the calendar imports fine and COT is
+    skipped because cot_reports is not installed. The summary's per-source
+    counts come from the MERGED store, so COT still shows its historical rows
+    and the run reads as a complete refresh."""
+    raw, store = tmp_path / "raw", tmp_path / "events.parquet"
+    raw.mkdir()
+    write_macro_tsv(raw / "cal.tsv",
+                    [("2020.01.15 13:30:00", "USD", "US", "high", "1", "", "", "CPI m/m")])
+
+    with pytest.raises(SystemExit, match=r"\['cftc_cot'\]"):
+        import_macro(config=_skip_config(), raw_dir=raw, store=store)
+
+
+def test_skipped_sources_can_be_accepted_explicitly(tmp_path) -> None:
+    """A deliberately partial import (no network, calendar only) stays possible
+    — it just has to be asked for."""
+    raw, store = tmp_path / "raw", tmp_path / "events.parquet"
+    raw.mkdir()
+    write_macro_tsv(raw / "cal.tsv",
+                    [("2020.01.15 13:30:00", "USD", "US", "high", "1", "", "", "CPI m/m")])
+
+    meta = import_macro(config=_skip_config(), raw_dir=raw, store=store,
+                        allow_skipped_sources=True)
+    assert meta["rows"] == 1
+    # what this run fetched is recorded separately from what the store holds,
+    # so the zero is visible rather than masked by the merge
+    assert meta["collected_by_source"] == {"mt5_calendar": 1, "cftc_cot": 0}
+
+
 # --- COT ---------------------------------------------------------------------
 
 def _cot_frame(rows):
-    """Minimal stand-in for a CFTC legacy_fut annual file."""
+    """Minimal stand-in for a CFTC legacy_fut annual file (no nonreportable
+    columns — exercises the derived path)."""
     return pd.DataFrame(rows, columns=[
         "Market and Exchange Names",
         "As of Date in Form YYMMDD",
@@ -126,6 +302,36 @@ def _cot_frame(rows):
         "Commercial Positions-Long (All)",
         "Commercial Positions-Short (All)",
     ])
+
+
+def _full_cot_frame(rows):
+    """The real file's shape: nonreportable and spreading columns present, and
+    every measure repeated for the (Old) and (Other) crop years."""
+    df = pd.DataFrame(rows, columns=[
+        "Market and Exchange Names",
+        "As of Date in Form YYMMDD",
+        "As of Date in Form YYYY-MM-DD",
+        "Open Interest (All)",
+        "Noncommercial Positions-Long (All)",
+        "Noncommercial Positions-Short (All)",
+        "Noncommercial Positions-Spreading (All)",
+        "Commercial Positions-Long (All)",
+        "Commercial Positions-Short (All)",
+        "Nonreportable Positions-Long (All)",
+        "Nonreportable Positions-Short (All)",
+    ])
+    # the crop-year duplicates carry deliberately different numbers, so a pick
+    # that reaches them instead of (All) shows up as wrong values, not just as
+    # a different column name
+    for suffix in ("Old", "Other"):
+        for measure in ("Open Interest", "Noncommercial Positions-Long",
+                        "Noncommercial Positions-Short", "Commercial Positions-Long",
+                        "Commercial Positions-Short", "Nonreportable Positions-Long",
+                        "Nonreportable Positions-Short"):
+            df[f"{measure} ({suffix})"] = 7
+    df["Change in Open Interest (All)"] = 11
+    df["% of Open Interest (OI) (All)"] = 13
+    return df
 
 
 GOLD = "GOLD - COMMODITY EXCHANGE INC."
@@ -200,3 +406,70 @@ def test_cot_ignores_the_yymmdd_date_column() -> None:
     frame = _cot_frame([(GOLD, "200107", "2020-01-07", 1, 2, 1, 1, 2)])
     (event,) = cot.events_from_frame(frame, CONTRACTS)
     assert event.event_ts_utc.year == 2020
+
+
+# --- COT: the third trader category and the identity that ties the three ------
+
+def test_nonreportable_is_read_from_the_file_when_present() -> None:
+    #                                      OI    ncL  ncS  spr   cL   cS  nrL  nrS
+    frame = _full_cot_frame([(GOLD, "200107", "2020-01-07",
+                              1000, 300, 100, 50, 150, 400, 120, 70)])
+    (event,) = cot.events_from_frame(frame, CONTRACTS)
+    p = event.payload
+
+    assert (p["nonrept_long"], p["nonrept_short"]) == (120.0, 70.0)
+    assert p["nonrept_net"] == 50.0
+    assert p["nonrept_derived"] is False
+    # and the three legs close the book: 200 + (-250) + 50 == 0
+    assert p["noncomm_net"] + p["comm_net"] + p["nonrept_net"] == 0.0
+
+
+def test_nonreportable_is_derived_when_the_file_omits_it() -> None:
+    """The identity determines the third leg exactly, so a file without the
+    columns still yields a usable small-trader series — flagged as derived,
+    because arithmetic cannot corroborate the two legs it came from."""
+    frame = _cot_frame([(GOLD, "200107", "2020-01-07", 500000, 300, 100, 150, 400)])
+    (event,) = cot.events_from_frame(frame, CONTRACTS)
+    p = event.payload
+
+    assert p["nonrept_net"] == 50.0            # -(200 + -250)
+    assert p["nonrept_derived"] is True
+    assert (p["nonrept_long"], p["nonrept_short"]) == (None, None)
+    assert p["noncomm_net"] + p["comm_net"] + p["nonrept_net"] == 0.0
+
+
+def test_crop_year_columns_are_not_read_as_the_whole_market() -> None:
+    """REGRESSION: every measure exists three times — (All), (Old), (Other).
+    (Old)/(Other) split the market by crop year and are genuinely different
+    series. A fragment match returns whichever the file lists first, which is
+    (All) only by column order."""
+    frame = _full_cot_frame([(GOLD, "200107", "2020-01-07",
+                              1000, 300, 100, 50, 150, 400, 120, 70)])
+    (event,) = cot.events_from_frame(frame, CONTRACTS)
+    p = event.payload
+
+    assert p["noncomm_long"] == 300.0    # not the 7 stamped on (Old)/(Other)
+    assert p["nonrept_long"] == 120.0
+    # 'Change in Open Interest' and '% of Open Interest' also contain the phrase
+    assert p["open_interest"] == 1000.0
+
+
+def test_zero_sum_violation_raises() -> None:
+    """A mis-picked column breaks the identity on essentially every row. That is
+    the only symptom — the numbers themselves stay plausible and correctly
+    dated — so the check has to be the thing that refuses the import."""
+    # nonreportable inconsistent with the other two legs by 5,000 contracts
+    frame = _full_cot_frame([(GOLD, "200107", "2020-01-07",
+                              1000, 300, 100, 50, 150, 400, 5000, 0)])
+    with pytest.raises(ValueError, match="zero-sum identity failed"):
+        cot.events_from_frame(frame, CONTRACTS)
+
+
+def test_zero_sum_tolerates_the_sources_own_rounding(caplog) -> None:
+    """CFTC rounds each leg independently, so real rows miss zero by 1-2
+    contracts. Raising on those would reject every genuine import."""
+    rows = [(GOLD, "200107", f"2020-01-{d:02d}", 1000, 300, 100, 50, 150, 400, 52, 0)
+            for d in range(1, 29)]  # 28 rows, net sum off by exactly 2
+    events = cot.events_from_frame(_full_cot_frame(rows), CONTRACTS)
+    assert len(events) == 28
+    assert "zero-sum" not in caplog.text  # within tolerance: not even a warning

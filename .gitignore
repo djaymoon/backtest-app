@@ -54,6 +54,13 @@ data/store/*/M30.parquet
 #                      network and are not rebuildable offline; the CFTC also
 #                      reshapes its archive over time. Worth the 2.4 MB.
 
+# --- MQL5 build output -------------------------------------------------------
+# tools/export_calendar.mq5 is the source and IS tracked — it is stage one of
+# the macro pipeline and was once lost precisely because it lived nowhere. The
+# .ex5 is what MetaEditor compiles it into: a binary, regenerated on every
+# build, and useless without the terminal that produced it.
+*.ex5
+
 # --- OS ----------------------------------------------------------------------
 Thumbs.db
 desktop.ini
