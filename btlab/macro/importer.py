@@ -11,7 +11,7 @@ produced this result?" stays answerable — the same reproducibility contract th
 candle store already honours.
 
 The merge is IDEMPOTENT: re-running a fresh export adds new rows and updates
-revised ones (dedup on source+scope+key+country+event_ts, keeping the last),
+revised ones (dedup on source+scope+key+country+event_ts+release_ts, last wins),
 and never duplicates. So run it once for a fixed window, then only to extend the
 window or pick up revisions.
 
@@ -77,8 +77,8 @@ def merge(new: pd.DataFrame, existing: pd.DataFrame | None) -> pd.DataFrame:
     "Later" means later in the CONCAT — existing rows first, freshly fetched
     rows second — which is what makes a re-import pick up a revision instead of
     duplicating it. That ordering has to survive the sort, and a duplicate pair
-    by definition shares its dedup key and therefore its release_ts_utc, so
-    every revision is a SORT TIE.
+    by definition shares its whole dedup key, release_ts_utc included, so every
+    revision is a SORT TIE.
 
     `kind="stable"` is load-bearing for exactly that reason. pandas defaults to
     quicksort, which reorders ties arbitrarily, so `keep="last"` was choosing
@@ -122,14 +122,17 @@ def differing_collisions(combined: pd.DataFrame) -> list[tuple]:
     differ is the opposite: the dedup is about to pick one and destroy the
     other, and the choice carries information.
 
-    In the 2026-08 export all 90 such groups were two distinct REFERENCE
-    PERIODS published at the same instant (in 61 of them one row's `previous`
-    was literally the other's `actual`) — the BEA's post-shutdown double PCE
-    release, Japan's holiday double-weeks. Nothing was wrong with the values;
-    the key held only the release instant, so it could not tell them apart.
-    That is fixed by the `period` column (see providers/mt5_calendar.py), and
-    this check is what makes the residue impossible to miss rather than
-    something verify.py mentions afterwards if you still have the raw TSV.
+    This check has already earned itself twice. It first caught 90 groups that
+    were two distinct REFERENCE PERIODS published at the same instant (in 61 of
+    them one row's `previous` was literally the other's `actual`) — the BEA's
+    post-shutdown double PCE release, Japan's holiday double-weeks. Then, when
+    `event_ts_utc` was switched to the reference period to fix exactly that, it
+    caught the far larger inverse: 10,162 groups where the FLASH and the FINAL
+    estimate of one period had collapsed onto each other. Both are cases of the
+    dedup key holding one half of an identity that needs two halves; see
+    DEDUP_KEYS in events.py.
+
+    Neither was a bad value. Both would have been invisible without this.
     """
     if combined.empty:
         return []
@@ -153,11 +156,12 @@ def check_collisions(combined: pd.DataFrame, *, allow: bool) -> None:
 
     sample = []
     for key, group in groups[:3]:
-        source, scope, k, country, event_ts = key
-        sample.append(f"    {event_ts} | {scope} | {country} | {k}")
+        fields = dict(zip(DEDUP_KEYS, key))
+        sample.append(f"    {fields['event_ts_utc']} described, released "
+                      f"{fields['release_ts_utc']} | {fields['scope']} "
+                      f"{fields['country']} | {fields['key']}")
         for _, r in group.iterrows():
-            sample.append(f"        actual={r['actual']!s:<22} previous={r['previous']!s:<22}"
-                          f" release={r['release_ts_utc']}")
+            sample.append(f"        actual={r['actual']!s:<22} previous={r['previous']!s:<22}")
     raise SystemExit(
         f"macro import aborted: {len(groups)} dedup key(s) carry rows with "
         f"DIFFERENT values; keeping one would destroy {n_rows} row(s).\n"

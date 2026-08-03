@@ -306,6 +306,24 @@ written to disk; the engine never needs the dashboard.
   `ctx.macro()` on a strategy that did not set `uses_macro` raises rather than
   returning an empty frame — a silent empty would make a broken strategy merely
   look unprofitable.
+- **A macro datum is identified by WHAT IT DESCRIBES and WHEN IT WAS PUBLISHED**
+  — `DEDUP_KEYS` carries both `event_ts_utc` and `release_ts_utc`, and it has
+  held only one at a time until now. Release alone could not separate two
+  reference periods published at the same instant (the BEA's Feb+Mar 2019 PCE):
+  94 rows destroyed per import. Period alone is far worse — it cannot separate
+  the FLASH from the FINAL estimate of one period, and 10,158 reference periods
+  carry more than one release, so it would have destroyed 10,573 rows. Both
+  together take differing collisions from 10,162 to 4. A new release stage is
+  genuinely new data and becomes its own row rather than overwriting the
+  estimate a strategy could actually have traded on at the earlier time.
+- **`event_ts_utc` may be AFTER `release_ts_utc`** — a forecast describes a
+  period that has not happened yet (Germany's GfK, Japan's 2-month-ahead IP
+  forecast: 647 rows, six series). This costs nothing in look-ahead terms
+  because nothing GATES on event time — the split filter, `MacroFeed.released()`
+  and `macro_ahead()` all key on release time, so a forecast published 30 Jan is
+  visible on 30 Jan and not before. `event_ts` answers "which period is this
+  about" and nothing more. A lead beyond `MAX_FORECAST_LEAD` (92 days) still
+  raises: that is a misread date column, not a long-range forecast.
 - **The macro importer aborts rather than lose rows quietly.** Three cases, all
   of which previously looked like a successful import: every requested source
   collecting nothing (the merge with the existing store makes a no-op

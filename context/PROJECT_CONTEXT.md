@@ -218,8 +218,23 @@ together at 2019-04-29 12:30 after the shutdown, and Japan's MOF publishes two
 holiday weeks at once. Those rows then shared a dedup key and one was destroyed
 — 94 rows, on every import, silently. Identified because in 61 of the 90
 colliding pairs one row's `previous` was literally the other's `actual`.
-`DEDUP_KEYS` never changed: the key was always right, the column feeding it was
-wrong.
+
+**A datum is identified by WHAT IT DESCRIBES and WHEN IT WAS PUBLISHED**, so
+`DEDUP_KEYS` carries both timestamps. Each alone is a trap, in opposite
+directions: release alone cannot separate two reference periods published at one
+instant (94 rows lost); *period* alone cannot separate the FLASH from the FINAL
+estimate of one period, and 10,158 reference periods carry more than one release
+— Spain's December HICP prints on 3 and again on 15 January — so it would have
+destroyed 10,573 rows, a hundred times the loss it was fixing. Both together
+take differing collisions from 10,162 to 4. A new release stage is genuinely new
+data and becomes its own row rather than overwriting the estimate a strategy
+could actually have traded on earlier.
+
+**`event_ts_utc` may be AFTER `release_ts_utc`.** A forecast describes a period
+that has not happened yet — Germany's GfK, Japan's 2-month-ahead IP forecast:
+647 rows across six series, max lead 14 days. Costless in look-ahead terms
+because nothing gates on event time. A lead beyond `MAX_FORECAST_LEAD` (92 days)
+still raises: that is a misread date column, not a long-range forecast.
 
 **Filters that apply at two layers must agree at both.** `impact` is a calendar
 concept and COT rows carry a null one, so it needs
@@ -319,7 +334,7 @@ construction — in that order.
 | Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
 | Concepts | `btlab/concepts/` | 🚫 blocked — waiting on `docs/definitions.md` |
 
-**Tests:** ✅ **326 passed** (`python -m pytest tests -q`). Was 127 four
+**Tests:** ✅ **333 passed** (`python -m pytest tests -q`). Was 127 four
 syncs ago; `test_resample.py` and `test_dukascopy.py` took it to 165, the macro
 COT/perf/dashboard work to 183, and the measured-spread cost model and its
 follow-ups the rest. Dashboard tests use
@@ -487,19 +502,16 @@ The critical path is still **yours, not the code's**.
 6. ~~Re-import the macro store~~ ✅ **done 2026-08-03.** 4,592/4,592 COT rows
    carry `nonrept_*`, zero-sum identity exact on every row, two consecutive runs
    produce an identical sha256.
-7. **Re-run `tools/export_calendar.mq5` inside MT5** — the one remaining step,
-   and it cannot run from Python. Drop the TSV in `data/macro/raw/`, then
-   `python -m btlab.macro.importer --replace`. Inspect the header and a few rows
-   first: the script is untested by construction. Until it is done the importer
-   **aborts** on the 90 collisions (intentional; `--allow-collisions` overrides).
-   Acceptance: `verify.py` check 5's break rate falls toward zero, the
-   `2019-04-29 12:30` PCE cluster holds both reference months, and the calendar
-   gains ~94 rows.
-7. **The engine's per-bar constant (~380 µs/bar, ~20 min for a full M1 pass).**
-   Not a quadratic — that was swept clean and is now guarded by
-   `tests/test_engine_scaling.py` — just pandas scalar-access overhead: 69% in
-   the strategy's own `.mean()` calls, 20% in `Feed.entry_bar()` returning a
-   pandas row per bar. Worth attacking before real M1 strategy work.
+7. ~~Re-run the MT5 export and re-import~~ ✅ **done 2026-08-03.** Store at
+   **179,826** rows (calendar 132,283 → 175,234). The `2019-04-29 12:30` PCE
+   cluster now holds both February and March; chain integrity 0.06% → **0.01%**;
+   anchor unmoved at 99.9%. Coverage grew 32% as a side effect — ~43k figures in
+   currencies the old export never reached (BRL, INR, SEK, ZAR, MXN, CNY, KRW,
+   NOK, SGD, HKD), inert unless a strategy declares those scopes.
+   **Note for future imports:** this export needs `--allow-collisions` for 4
+   residual groups (3 same-instant revision artifacts, 1 MT5 duplicate pair
+   differing only in `value_id`). If that count ever moves off 4, look at it
+   rather than re-passing the flag.
 
 After definitions: first real strategy end to end, following the definitions doc
 exactly, killed rather than tuned if it fails validation.

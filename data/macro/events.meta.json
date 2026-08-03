@@ -1,22 +1,22 @@
 {
-  "rows": 136875,
+  "rows": 179826,
   "sources": [
     "cftc_cot",
     "mt5_calendar"
   ],
   "rows_by_source": {
-    "mt5_calendar": 132283,
+    "mt5_calendar": 175234,
     "cftc_cot": 4592
   },
   "collected_by_source": {
-    "mt5_calendar": 132377,
+    "mt5_calendar": 175238,
     "cftc_cot": 4592
   },
-  "event_start": "2014-01-01 22:10:00+00:00",
-  "event_end": "2026-12-30 19:00:00+00:00",
-  "release_start": "2014-01-01 22:10:00+00:00",
-  "release_end": "2026-12-30 19:00:00+00:00",
+  "event_start": "2013-07-01 00:00:00+00:00",
+  "event_end": "2027-01-01 00:00:00+00:00",
+  "release_start": "2014-01-01 00:00:00+00:00",
+  "release_end": "2026-12-31 11:30:00+00:00",
   "broker_timezone": "Etc/UTC",
-  "imported_at": "2026-08-03T07:03:50",
-  "sha256": "20c566d28e9a584c179936f46426a0bcefcc87aeb25a23bebef077b15afa5892"
+  "imported_at": "2026-08-03T23:40:20",
+  "sha256": "5f426853b210fbffdc96f1ef4bbdd937f5de953d4ded9878d29b0979ee99ce43"
 }

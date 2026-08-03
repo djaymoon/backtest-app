@@ -10,7 +10,10 @@ on every import; and the `impact` filter deleted 100% of positioning at the
 engine layer. Plus: the all-skips import path reported success while writing
 nothing new, COT gained its third trader category with the zero-sum identity as
 a parse check, and a per-bar scaling guard now stands where two quadratics have
-already landed (326 tests green, was 303).
+already landed. The MT5 re-export then landed, and the guards added here
+immediately caught two more of the same shape **in the fix itself** — a forecast
+is not a corrupt row, and keying on the reference period alone collapses the
+flash and final estimates of one period (333 tests green, was 303).
 
 ## What changed
 
@@ -213,6 +216,84 @@ Three new importer guards, all previously silent:
   moment that file moves. Current store: **75 / 116,417 (0.06%)**, concentrated
   in exactly the colliding series.
 
+### 3c-ii. Running the new export found two more of the same, in the fix itself
+
+The MQL5 re-export worked — 14 columns, `period` correct, all 175,238 `value_id`s
+distinct. `--replace` then aborted twice, and both aborts were the collision
+guard and the record invariant doing exactly what they were added for.
+
+**First: a forecast is not a corrupted row.** `MacroEvent.__post_init__` asserted
+`release_ts >= event_ts` — "a number cannot be published before the period it
+describes". True of every backward-looking release, false of a forecast. Germany's
+GfK Consumer Climate is published in late month FOR the following month; Japan
+publishes a 2-month-ahead industrial production forecast. 647 rows, six named
+series, max lead 14.1 days. The rule could never fire while the calendar set
+`event_ts == release_ts` on every row, so the first real `period` data violated
+it immediately. Relaxed to a BOUNDED rule: a lead is allowed up to
+`MAX_FORECAST_LEAD` (92 days, ~6.5x the observed max), beyond which it still
+raises — a misread date column lands years out, not weeks. The provider now
+reports the count and the distinct series names on every import, because a
+handful of named series is what correct looks like and the same count smeared
+across hundreds of series would mean `period` is the wrong column.
+
+**Second, and much larger: the fix had the same flaw as the bug, inverted.**
+Keying `event_ts` on the reference period separated the simultaneous releases —
+and collapsed the FLASH and the FINAL estimate of the same period onto each
+other. Spain's December 2013 HICP is published on 3 January and again on 15
+January; Korea's trade balance and Singapore's GDP work the same way. **10,158
+reference periods in this export carry more than one release**, and the abort
+named 10,162 colliding keys / 10,573 rows — a hundred times the 94-row loss it
+was fixing.
+
+Measured directly:
+
+| dedup key | colliding groups with differing rows |
+|---|---|
+| release only (the old scheme) | 104 |
+| period only (the naive fix) | 10,162 |
+| **period + release** | **4** |
+
+So `DEDUP_KEYS` now carries both. The statement it encodes: **a datum is
+identified by what it describes AND when it was published.** The old key held
+"when published" and lost "what period"; the naive fix held "what period" and
+lost "when published". A new release stage is genuinely new data — a strategy on
+3 January must see the flash and one on 15 January the final — so it correctly
+becomes its own row rather than overwriting the number that was actually
+tradeable earlier.
+
+Both bugs were invisible in every other respect. Every individual row was
+perfect. The collision guard added earlier this session is the only reason
+either surfaced, and it has now paid for itself twice on the same day.
+
+**And then a third, in the check I wrote to detect the first.** `check_chain`
+sorted by `release_ts_utc` alone, so two rows sharing a release instant tied,
+and the tie resolved to whatever order the store held. Japan's MOF double-weeks
+sat later-period-first, so the check compared them backwards and reported a
+break on two rows that chain perfectly: **158 of 159 breaks were false**. Adding
+`event_ts_utc` as the second sort key took it to 20 / 155,453 (0.01%). Same
+shape as the quicksort bug in `merge()` — a sort key that ties, resolved
+arbitrarily. Fifth instance in one session, this time in my own new code.
+
+**Results after the re-import:**
+
+- store **136,875 → 179,826** rows; calendar **132,283 → 175,234**
+- the acceptance test passes: the `2019-04-29 12:30` PCE cluster now holds
+  **both** February and March, and the chains read correctly (March's
+  `previous` = February's `actual`). Japan's holiday double-week likewise.
+- chain integrity **0.06% → 0.01%**, on 33% more data
+- anchor unmoved at **99.9%** (1399/1401); COT 0 derived, zero-sum deviation 0
+- 4 residual collisions accepted with `--allow-collisions`: three are
+  same-instant revision artifacts, one is a pair of MT5 rows identical but for
+  their `value_id`. 4 rows out of 175,238.
+
+**Coverage grew 32%** as a side effect: ~43k figures in currencies the old
+export never reached — BRL, INR, SEK, ZAR, MXN, CNY, KRW, NOK, SGD, HKD, real
+series (CPI y/y, Trade Balance, Retail Sales). The new script walks all of
+`CalendarCountries()`. They are inert unless a strategy declares those scopes.
+GBP's *train* universe is unchanged at 9,383 rows, because its double-period
+releases are all 2024+ and the train split ends 2023-01-01 — which is what makes
+the blackout regression below meaningful.
+
 ### 3d. Two smaller holes, both of the "the guard disables itself" kind
 
 `MacroFeed._view()` filtered `impact` with a bare `.isin()`. Impact is a calendar
@@ -277,7 +358,7 @@ before trusting any absolute timing taken on this box. The test was deliberately
 NOT marked slow: a guard that does not run is not a guard, and the tempting
 response to a slow run — loosening the bound — ends with it testing nothing.
 
-**Tests: 326 passed** (was 303).
+**Tests: 333 passed** (was 303).
 
 ## Open after this session
 
@@ -292,16 +373,20 @@ response to a slow run — loosening the bound — ends with it testing nothing.
   COT blackout over the first 3,000 H1 train bars is now **99 bars, all Friday**
   (was 90 bars, all Monday), on a report dated the Tuesday before, with `actual`
   masked.
-- **Re-run `tools/export_calendar.mq5` inside MT5**, drop the TSV in
-  `data/macro/raw/`, then `python -m btlab.macro.importer --replace`. This is the
-  one remaining step and it is yours — the script cannot run from Python.
-  Check the header and a few rows before importing; the file is untested by
-  construction (it only executes inside the terminal). Until then the importer
-  will **abort** on the 90 collisions, which is intentional; pass
-  `--allow-collisions` if you need a refresh before you get to the export.
-  Afterwards: check 5's break rate should fall toward zero, the `2019-04-29
-  12:30` PCE cluster should hold both reference months, and the calendar should
-  gain ~94 rows.
+- ~~Re-run the MT5 export and re-import~~ ✅ **done.** See 3c-ii: store at
+  179,826 rows, PCE cluster holds both reference months, chain integrity 0.01%,
+  anchor unmoved at 99.9%.
+- **Future imports of this export need `--allow-collisions`** for the 4 residual
+  groups (three same-instant revision artifacts, one MT5 duplicate pair
+  differing only in `value_id`). If that number ever moves off 4, look at it
+  rather than re-passing the flag — the count is the signal, and a flag people
+  learn to always pass is a guard that has stopped guarding.
+- **`docs/definitions.md` fixtures.** Five bugs this session shared one shape: a
+  representation too coarse to hold a distinction the data makes. When
+  hand-marking fixtures for a concept, the set has to be able to express BOTH
+  SIDES of every distinction the definition draws, or a green test proves
+  nothing. `test_macro_feed_partition.py` passed for weeks against a fixture
+  where `event_time == release_time` — structurally incapable of failing.
 - **The suspected revision look-ahead is CLEARED** — recorded so nobody
   re-opens it. The store holds *as-first-published* figures: Apr-2021 NFP
   `266000` (later revised to +278k), Jan-2019 `304000`, Apr-2020 `-20500000` all

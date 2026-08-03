@@ -1,11 +1,11 @@
 """Macro ingest: the MT5 TSV parser, the COT parser, and the idempotent merge."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
 
-from btlab.macro.events import MacroEvent, to_frame
+from btlab.macro.events import MAX_FORECAST_LEAD, MacroEvent, to_frame
 from btlab.macro.importer import (
     check_collisions,
     check_rekeyed_calendar,
@@ -193,6 +193,72 @@ def test_period_column_separates_simultaneous_releases(tmp_path) -> None:
     merged = merge(to_frame(events), None)
     assert len(merged) == 2, "the two reference periods still collapsed"
     check_collisions(combine(to_frame(events), None), allow=False)  # no collision left
+
+
+def _period_tsv(tmp_path, release: str, period: str, name: str = "GfK Consumer Climate"):
+    tsv = tmp_path / "cal.tsv"
+    tsv.write_text(
+        "server_time\tperiod\tcurrency\tcountry\timportance\tactual\tforecast\tprevious\tevent_name\n"
+        f"{release}\t{period}\tEUR\tDE\tmedium\t1.0\t\t0.5\t{name}\n",
+        encoding="utf-8",
+    )
+    return tsv
+
+
+def test_a_forecast_may_describe_a_period_that_has_not_happened(tmp_path) -> None:
+    """Published 30 Jan, describing February. `release >= event` holds for every
+    BACKWARD-looking release — CPI, GDP, NFP all describe a period that ended —
+    and is simply false for a forecast. The rule could not fire while the
+    calendar set event_ts == release_ts on every row, so the first real `period`
+    data violated it immediately."""
+    tsv = _period_tsv(tmp_path, "2014.01.30 23:50:00", "2014.02.01 00:00:00")
+    (event,) = mt5_calendar.read_tsv(tsv, "Etc/UTC")
+
+    assert event.event_ts_utc > event.release_ts_utc
+    assert (event.event_ts_utc - event.release_ts_utc).days == 1
+
+
+def test_a_period_far_beyond_publication_is_still_refused(tmp_path) -> None:
+    """The bound is what keeps the check meaningful. A misread date column lands
+    years out, not weeks, and that must stay an abort rather than be waved
+    through as a very long-range forecast."""
+    tsv = _period_tsv(tmp_path, "2014.01.30 23:50:00", "2019.02.01 00:00:00")
+    with pytest.raises(ValueError, match="beyond the 92-day limit"):
+        mt5_calendar.read_tsv(tsv, "Etc/UTC")
+
+
+def test_the_bound_is_exactly_max_forecast_lead(tmp_path) -> None:
+    """Pinned at the edge rather than at a comfortable distance from it, so the
+    limit cannot drift silently. A quarterly forward-looking indicator (Brazil's
+    BNDES TJLP is set for the upcoming quarter) has to fit inside it."""
+    release = datetime(2014, 1, 2, tzinfo=UTC)
+    fmt = "%Y.%m.%d %H:%M:%S"
+
+    at_limit = release + MAX_FORECAST_LEAD
+    tsv = _period_tsv(tmp_path, release.strftime(fmt), at_limit.strftime(fmt))
+    (event,) = mt5_calendar.read_tsv(tsv, "Etc/UTC")
+    assert event.event_ts_utc - event.release_ts_utc == MAX_FORECAST_LEAD
+
+    over = at_limit + timedelta(days=1)
+    tsv = _period_tsv(tmp_path, release.strftime(fmt), over.strftime(fmt))
+    with pytest.raises(ValueError, match="beyond the"):
+        mt5_calendar.read_tsv(tsv, "Etc/UTC")
+
+
+def test_backward_looking_rows_are_unaffected(tmp_path) -> None:
+    tsv = _period_tsv(tmp_path, "2014.03.15 13:30:00", "2014.02.01 00:00:00")
+    (event,) = mt5_calendar.read_tsv(tsv, "Etc/UTC")
+    assert event.release_ts_utc > event.event_ts_utc
+
+
+def test_forecast_rows_are_reported_not_silently_permitted(tmp_path, caplog) -> None:
+    """Permitting them silently would discard the cheapest signal that the
+    period mapping is sound: a few named series is right, the same count across
+    hundreds of series means `period` is the wrong column."""
+    tsv = _period_tsv(tmp_path, "2014.01.30 23:50:00", "2014.02.01 00:00:00")
+    mt5_calendar.read_tsv(tsv, "Etc/UTC")
+    assert "period AFTER their release" in caplog.text
+    assert "GfK Consumer Climate" in caplog.text
 
 
 def test_export_without_period_still_imports(tmp_path, caplog) -> None:

@@ -136,7 +136,34 @@ def read_tsv(path: str | Path, server_tz: str) -> list[MacroEvent]:
         raise ValueError(f"{path}: no parseable rows found")
     log.info("mt5_calendar: parsed %d rows, skipped %d, no period %d (tz %s -> UTC)",
              len(events), skipped, no_period, server_tz)
+    _report_forecasts(events)
     return events
+
+
+def _report_forecasts(events: list[MacroEvent]) -> None:
+    """Say how many rows describe a period that has not happened yet, and which.
+
+    Forward-looking entries are legitimate — a forecast is exactly that — and
+    MacroEvent permits them within MAX_FORECAST_LEAD. But permitting them
+    SILENTLY would throw away the only cheap signal that the period mapping is
+    sound. A handful of named series (2026-08: 647 rows over six — Japan's
+    2-month-ahead IP forecast, Germany's GfK, Korea's BOK BSI, Norges Bank's FX
+    purchases, Brazil's TJLP, South Africa's FNB/BER) is what correct looks
+    like. The same count smeared across hundreds of series would mean `period`
+    is being read off the wrong column, and that has to be visible on the import
+    that introduces it rather than discovered months later.
+    """
+    ahead = [e for e in events if e.event_ts_utc > e.release_ts_utc]
+    if not ahead:
+        return
+    series = sorted({e.key for e in ahead})
+    worst = max(e.event_ts_utc - e.release_ts_utc for e in ahead)
+    shown = ", ".join(series[:6]) + (f", +{len(series) - 6} more" if len(series) > 6 else "")
+    log.warning(
+        "mt5_calendar: %d row(s) describe a period AFTER their release across "
+        "%d series (max lead %d days) — forecasts, allowed: %s",
+        len(ahead), len(series), worst.days, shown,
+    )
 
 
 def _parse_stamp(raw, tz) -> datetime | None:

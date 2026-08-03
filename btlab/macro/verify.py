@@ -218,7 +218,17 @@ def check_chain(df: pd.DataFrame) -> float:
     """
     _h("5. SERIES CHAIN INTEGRITY  (previous[N] == actual[N-1])")
 
-    cal = df[df.kind == "calendar"].sort_values("release_ts_utc", kind="stable").copy()
+    # Ordered by release, then by the period described. That second key is not
+    # decoration: when an agency publishes two reference periods at the same
+    # instant, release time alone TIES, and the tie resolves to whatever order
+    # the store happens to hold. Japan's MOF double-weeks sat later-period-first,
+    # so this check compared them backwards and reported a break on two rows
+    # that chain perfectly — 158 of 159 false breaks before the second key was
+    # added. Same shape as the quicksort bug in importer.merge(): a sort key
+    # that ties, resolved arbitrarily.
+    cal = df[df.kind == "calendar"].sort_values(
+        ["release_ts_utc", "event_ts_utc"], kind="stable"
+    ).copy()
     if cal.empty:
         print("  no calendar rows — nothing to chain")
         return 0.0
