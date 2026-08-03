@@ -14,6 +14,14 @@ computes nothing. Three things it is for:
      thing: since the COT expansion, GBP and EUR carry both calendar releases
      and positioning reports, and a single blended count per scope would hide
      that one of the two starts later or stops earlier.
+
+     KIND, not SOURCE, is the axis here. The two partition the store
+     identically today (mt5_calendar↔calendar, cftc_cot↔cot), so offering both
+     as filters was two controls for one cut. They are not the same idea —
+     kind is WHAT a row is, and is what a strategy declares via `macro_kinds`;
+     source is only WHICH IMPORTER WROTE IT. Kind therefore keeps the filter
+     and the column, and source is demoted to a provenance line under coverage,
+     which stays informative if a kind ever gains a second provider.
   4. COT positioning as CHANGE, not level — a Commitments of Traders report is
      read as "what did traders do this week", and the store only holds levels,
      so the week-over-week change is computed (in dashboard/common.py). Those
@@ -86,7 +94,7 @@ def macro_page() -> None:
 
         theme.hero([
             ("EVENTS", f"{len(df):,}", "", f"{df['scope'].nunique()} SCOPES · "
-                                          f"{df['source'].nunique()} SOURCES"),
+                                          f"{df['kind'].nunique()} KINDS"),
             ("SPAN", f"{df['event_time'].min():%Y}–{df['event_time'].max():%Y}", "",
              f"{df['event_time'].min():%d %b %Y} → {df['event_time'].max():%d %b %Y}"),
             # positioning gets its own tile because it is the kind you cannot
@@ -98,7 +106,7 @@ def macro_page() -> None:
              f"MAX LAG {lag.max().days}D · RELEASED AFTER THE FACT"),
         ])
 
-        state = {"scope": [], "kind": [], "impact": [], "source": [], "year": [],
+        state = {"scope": [], "kind": [], "impact": [], "year": [],
                  "month": None, "limit": PAGE_ROWS}
 
         @ui.refreshable
@@ -110,8 +118,6 @@ def macro_page() -> None:
                 view = view[view["kind"].isin(state["kind"])]
             if state["impact"]:
                 view = view[view["impact"].isin(state["impact"])]
-            if state["source"]:
-                view = view[view["source"].isin(state["source"])]
             if state["year"]:
                 view = view[view["event_time"].dt.year.isin(state["year"])]
 
@@ -151,12 +157,13 @@ def macro_page() -> None:
             # Kind is the dimension a strategy declares via `macro_kinds`, and
             # since the COT expansion a scope alone no longer identifies what
             # you are looking at — GBP and EUR hold calendar AND positioning.
+            # There is deliberately no Source filter beside it: source and kind
+            # cut the store the same way, so it was a second control for one
+            # decision. Provenance lives under COVERAGE instead.
             ui.select(sorted(df["kind"].dropna().unique()), label="Kind", multiple=True,
                       clearable=True, on_change=on_change("kind")).classes("min-w-[150px]")
             ui.select(sorted(df["impact"].dropna().unique()), label="Impact", multiple=True,
                       clearable=True, on_change=on_change("impact")).classes("min-w-[150px]")
-            ui.select(sorted(df["source"].unique()), label="Source", multiple=True,
-                      clearable=True, on_change=on_change("source")).classes("min-w-[150px]")
             ui.select(sorted(df["event_time"].dt.year.unique().tolist()), label="Year",
                       multiple=True, clearable=True,
                       on_change=on_change("year")).classes("min-w-[150px]")
@@ -225,6 +232,27 @@ def _render_coverage(view: pd.DataFrame) -> None:
     with theme.card("COVERAGE", right=right + ("S" if kinds != 1 else "")):
         ui.html(f'<table class="pt-table"><thead>{header}</thead>'
                 f'<tbody>{"".join(rows)}</tbody></table>')
+        ui.label(
+            f"Built from {_provenance(view)}. Kind is what a row IS, and is the "
+            "axis a strategy declares via macro_kinds; source is only which "
+            "importer wrote it, which is why it is stated here rather than "
+            "offered as a second filter that cuts the store the same way."
+        ).classes("pt-prose")
+
+
+def _provenance(view: pd.DataFrame) -> str:
+    """Which importer stands behind each kind, read off the data.
+
+    Written as a sentence rather than a filter because source and kind
+    currently partition the store identically — mt5_calendar↔calendar,
+    cftc_cot↔cot — so a Source control offered a second way to make the same
+    cut. Computed rather than hard-coded so that the day a kind gains a second
+    provider (another calendar feed, say), this line says so and source stops
+    being redundant on its own.
+    """
+    per_kind = view.groupby("kind")["source"].unique()
+    return " · ".join(f"{kind} ← {', '.join(sorted(sources))}"
+                      for kind, sources in per_kind.items())
 
 
 def _pos(v) -> str:

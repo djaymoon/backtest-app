@@ -243,6 +243,23 @@ async def test_coverage_separates_kinds_within_one_scope(many_cot_scopes, user: 
     await user.should_see(content="4 SCOPES · 2 KINDS")
 
 
+async def test_provenance_replaces_a_redundant_source_filter(
+    many_cot_scopes, user: User
+) -> None:
+    """`source` and `kind` cut the store identically (mt5_calendar↔calendar,
+    cftc_cot↔cot), so offering both as filters was two controls for one
+    decision. Kind keeps the filter — it is the axis a strategy declares via
+    `macro_kinds` — and source is stated as provenance instead, computed from
+    the data so it stops being redundant the day a kind gains a second feed."""
+    await user.open("/macro")
+    await user.should_see(content="calendar ← mt5_calendar · cot ← cftc_cot")
+
+    # no filter may be offering the source values as choices
+    sources = {"mt5_calendar", "cftc_cot"}
+    for select in user.find(ui.select).elements:
+        assert not sources & set(select.options or [])
+
+
 def test_cot_change_is_computed_across_a_contract_rename(monkeypatch) -> None:
     """A renamed contract is ONE series (config/macro.yaml lists both names under
     one scope). Grouping the deltas by market name instead of scope would
