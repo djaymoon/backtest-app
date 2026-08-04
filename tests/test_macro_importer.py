@@ -1,6 +1,6 @@
 """Macro ingest: the MT5 TSV parser, the COT parser, and the idempotent merge."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -9,6 +9,7 @@ from btlab.macro.events import MAX_FORECAST_LEAD, MacroEvent, to_frame
 from btlab.macro.importer import (
     check_collisions,
     check_rekeyed_calendar,
+    check_rekeyed_cot,
     combine,
     import_macro,
     merge,
@@ -293,6 +294,49 @@ def test_rekey_check_ignores_a_store_with_no_calendar_rows() -> None:
     check_rekeyed_calendar(cot, cot)  # must not raise
 
 
+def _cot_row(report, release):
+    return MacroEvent(source="cftc_cot", kind="cot", scope="XAU", key="GOLD",
+                      country="US", event_ts_utc=report, release_ts_utc=release)
+
+
+def test_rekeyed_cot_refuses_to_merge() -> None:
+    """The same failure as the calendar one, from the OTHER timestamp.
+
+    A COT release instant is derived — the CFTC's files record only the report's
+    as-of date — so correcting the derivation (the Monday-dated reports, the
+    shutdown backlogs) changes release_ts_utc, which is also part of the dedup
+    key. A merge would then ADD the corrected row and KEEP the wrong one: one
+    report, two releases, and the earlier of the two is exactly the look-ahead
+    the correction removed.
+    """
+    old = to_frame([_cot_row(datetime(2018, 12, 24, tzinfo=UTC),
+                             datetime(2018, 12, 27, 20, 30, tzinfo=UTC))])
+    new = to_frame([_cot_row(datetime(2018, 12, 24, tzinfo=UTC),
+                             datetime(2019, 2, 1, 20, 30, tzinfo=UTC))])
+
+    with pytest.raises(SystemExit, match="--replace"):
+        check_rekeyed_cot(new, old)
+
+
+def test_unchanged_cot_releases_merge_normally() -> None:
+    """A re-import that changes nothing must stay a no-op — the check has to
+    catch a MOVED release, not the existence of COT rows."""
+    rows = to_frame([_cot_row(datetime(2020, 1, 7, tzinfo=UTC),
+                              datetime(2020, 1, 10, 20, 30, tzinfo=UTC))])
+    check_rekeyed_cot(rows, rows)  # must not raise
+
+
+def test_cot_rekey_check_allows_a_calendar_reissue() -> None:
+    """Scoped to COT on purpose. A calendar PERIOD legitimately carries several
+    releases — Spain's December HICP prints on 3 January and again on 15 — and
+    10,158 such periods exist, which is why both timestamps are in the dedup key
+    at all. The same signature on the calendar is data, not a re-key."""
+    flash = _cal("HICP", (2020, 1, 3, 10, 0))
+    final = _cal("HICP", (2020, 1, 15, 10, 0))
+    final.event_ts_utc = flash.event_ts_utc
+    check_rekeyed_cot(to_frame([final]), to_frame([flash]))  # must not raise
+
+
 # --- the all-skips path ------------------------------------------------------
 #
 # Every provider warns-and-returns-[] rather than raising, so that one bad
@@ -534,8 +578,12 @@ def test_zero_sum_violation_raises() -> None:
 def test_zero_sum_tolerates_the_sources_own_rounding(caplog) -> None:
     """CFTC rounds each leg independently, so real rows miss zero by 1-2
     contracts. Raising on those would reject every genuine import."""
-    rows = [(GOLD, "200107", f"2020-01-{d:02d}", 1000, 300, 100, 50, 150, 400, 52, 0)
-            for d in range(1, 29)]  # 28 rows, net sum off by exactly 2
+    # 28 weekly reports. They have to be real TUESDAYS: release_utc refuses any
+    # other weekday, because a report dated mid-week means the as-of column is
+    # being misread and every release instant in the series is then wrong.
+    tuesdays = [date(2020, 1, 7) + timedelta(weeks=w) for w in range(28)]
+    rows = [(GOLD, d.strftime("%y%m%d"), d.isoformat(), 1000, 300, 100, 50, 150, 400, 52, 0)
+            for d in tuesdays]  # net sum off by exactly 2
     events = cot.events_from_frame(_full_cot_frame(rows), CONTRACTS)
     assert len(events) == 28
     assert "zero-sum" not in caplog.text  # within tolerance: not even a warning

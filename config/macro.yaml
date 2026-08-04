@@ -79,6 +79,75 @@ cot_contracts:
 # First year of COT history to fetch. Matches the candle store's start (2014).
 cot_start_year: 2014
 
+# Weeks the CFTC did NOT publish on the normal Friday. report date -> the
+# instant it actually became public, in ET (the clock the CFTC publishes on).
+#
+# WHY THIS FILE HAS TO CARRY THEM. The release instant of a COT report is not
+# recorded in the CFTC's data files — only the report's own as-of date is. So
+# providers/cot.py DERIVES the release as "the Friday of the following week",
+# which is right ~98% of the time and knows nothing about a week the agency was
+# shut. During a federal appropriations lapse COT goes dark for weeks and the
+# backlog is published later, in order; the rule cheerfully stamps each of those
+# reports three days after its own date. The store then asserts that positioning
+# nobody saw until March was readable in January — up to SEVEN WEEKS of
+# look-ahead, on the single series a regime system would be built from, sitting
+# undetectable in the middle of a split. Nothing about those rows looks wrong.
+#
+# Two lapses touch this store's range. Every report date below is present in the
+# store and matches the CFTC's own tables exactly.
+#
+# 2018-12-22..2019-01-25 (35 days). CFTC press release 7864-19: publication
+# resumed Friday 2019-02-01 with the 2018-12-24 report, "one report on Tuesday
+# and another on Friday of each week until the reports are current". That is 11
+# slots for the 11 backlogged reports, and the last of them lands on
+# 2019-03-08 — which IS that report's normal Friday, so the chain closes on
+# itself rather than on an assumption. The intermediate dates are the CFTC's
+# stated cadence, pinned at both ends; the endpoints are published fact.
+#   https://www.cftc.gov/PressRoom/PressReleases/7864-19
+#
+# 2025-10-01..2025-11-12 (43 days). Here the CFTC published the catch-up table
+# outright, so all 13 rows are read off it directly — no cadence inference at
+# all. Press release 9147-25 supersedes the slower schedule in 9138-25.
+#   https://www.cftc.gov/PressRoom/PressReleases/9147-25
+#
+# 15:30 ET is the standard COT release time and the one 9138-25 restates for the
+# resumption. Only the DAY was ever in question here; the hour is unchanged.
+#
+# A report whose real release equals the rule's answer is deliberately absent —
+# an override is a correction, not a restatement. Everything not listed keeps
+# `release_derived: true` in its payload, which is how a reader tells a computed
+# release instant from a declared one. `python -m btlab.macro.verify` check 7
+# reports the count.
+cot_release_overrides:
+  # 2018-19 lapse — backlog cleared 2019-03-08
+  2018-12-24: 2019-02-01 15:30:00
+  2018-12-31: 2019-02-05 15:30:00
+  2019-01-08: 2019-02-08 15:30:00
+  2019-01-15: 2019-02-12 15:30:00
+  2019-01-22: 2019-02-15 15:30:00
+  2019-01-29: 2019-02-19 15:30:00
+  2019-02-05: 2019-02-22 15:30:00
+  2019-02-12: 2019-02-26 15:30:00
+  2019-02-19: 2019-03-01 15:30:00
+  2019-02-26: 2019-03-05 15:30:00
+  # 2019-03-05 -> 2019-03-08 is already the normal Friday: no correction needed,
+  # and it is what pins the far end of the cadence above.
+
+  # 2025 lapse — backlog cleared 2025-12-29, table read off 9147-25
+  2025-09-30: 2025-11-19 15:30:00
+  2025-10-07: 2025-11-21 15:30:00
+  2025-10-14: 2025-11-25 15:30:00
+  2025-10-21: 2025-12-02 15:30:00
+  2025-10-28: 2025-12-05 15:30:00
+  2025-11-04: 2025-12-09 15:30:00
+  2025-11-10: 2025-12-10 15:30:00
+  2025-11-18: 2025-12-12 15:30:00
+  2025-11-25: 2025-12-15 15:30:00
+  2025-12-02: 2025-12-17 15:30:00
+  2025-12-09: 2025-12-19 15:30:00
+  2025-12-16: 2025-12-23 15:30:00
+  2025-12-23: 2025-12-29 15:30:00
+
 # Impact levels, weakest to strongest. Strategies filter on these names; the
 # importer normalizes every provider's spelling into this vocabulary.
 impact_levels: [low, medium, high, holiday]

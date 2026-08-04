@@ -450,12 +450,19 @@ def tab_strip(items: list[tuple[str, object, bool]], current, on_select) -> None
                 tab.on("click", lambda _, v=value: on_select(v))
 
 
-def mono_button(label: str, on_click) -> None:
+def mono_button(label: str, on_click, marker: str | None = None) -> None:
     """Small flat mono button, same printed treatment as a tab. For the rare
-    in-card action (paging a long table) — never for anything that writes."""
+    in-card action (paging a long table) — never for anything that writes.
+
+    `marker` is the stable test handle, exactly as tab_strip stamps `tab:<label>`
+    on its tabs. Without one a test can only find this button by its visible
+    text, which carries a row count and so changes with the data.
+    """
     with ui.element("div").classes("pt-tabs pt-tabs-plain"):
-        ui.html(esc(label), tag="button").classes("pt-tab").on(
-            "click", lambda _: on_click())
+        button = ui.html(esc(label), tag="button").classes("pt-tab")
+        if marker:
+            button.mark(marker)
+        button.on("click", lambda _: on_click())
 
 
 def hero(items: list[tuple[str, str, str, str]]) -> None:

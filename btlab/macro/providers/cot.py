@@ -9,6 +9,16 @@ that did not exist yet — a three-day look-ahead that will flatter almost any
     event_ts_utc   = the Tuesday the report describes
     release_ts_utc = the Friday 15:30 ET it was published
 
+THE RELEASE INSTANT IS NOT IN THE SOURCE DATA
+The CFTC's files record the report's as-of date and nothing about when it was
+published, so release_ts_utc is DERIVED from it. That is fine for the ~98% of
+weeks the agency publishes on schedule, and wrong by weeks when it does not:
+during a federal appropriations lapse COT goes dark and the backlog is released
+later, in order. Two such lapses fall inside this store's range (2018-19,
+2025). `cot_release_overrides` in config/macro.yaml carries the verified real
+dates; `resolve_release()` applies them and stamps `release_derived` on every
+row so a computed instant is distinguishable from a declared one.
+
 Requires the optional `cot_reports` package and network access. Fetching happens
 at IMPORT time only; a backtest never touches the network — it reads the frozen
 data/macro/events.parquet like every other source.
@@ -32,16 +42,86 @@ ET = ZoneInfo("America/New_York")
 UTC = timezone.utc
 
 
-def release_utc(report_tuesday: date) -> datetime:
-    """The Friday 15:30 ET after `report_tuesday`, in UTC.
+# Report dates the CFTC dates to something other than a Tuesday. A holiday in
+# the reporting week moves the snapshot back to the Monday; the release still
+# lands on the same Friday.
+_VALID_REPORT_WEEKDAYS = {0: "Monday", 1: "Tuesday"}
 
-    Federal holidays occasionally push a release to the following Monday; that
-    edge is not modelled. The effect is conservative in only one direction, so
-    if you ever build a strategy that trades within hours of the COT release,
-    verify the handful of holiday weeks by hand first.
+
+def release_utc(report_date: date) -> datetime:
+    """The Friday 15:30 ET of the week following `report_date`, in UTC.
+
+    NOT `report_date + 3 days`, which is what this used to be. That silently
+    assumes every report is dated Tuesday, and 42 rows in the 2026-08 store are
+    dated MONDAY — holiday weeks, where the CFTC moves the snapshot back a day
+    but still publishes on the same Friday. Adding three days to those put the
+    "release" on a Thursday: the data became visible to a backtest a full day
+    before it existed, on exactly the weeks around a holiday when a positioning
+    strategy is most likely to behave oddly anyway.
+
+    Advancing to the next Friday handles both: Tuesday +3, Monday +4, one
+    correct answer. Anything other than a Monday or Tuesday raises — the CFTC
+    does not date reports on other weekdays, so that is a misread date column,
+    and a misread column would shift the ENTIRE series rather than 42 rows.
     """
-    friday = report_tuesday + timedelta(days=3)
+    weekday = report_date.weekday()
+    if weekday not in _VALID_REPORT_WEEKDAYS:
+        raise ValueError(
+            f"COT report dated {report_date} is a {report_date.strftime('%A')}. "
+            "CFTC reports are dated Tuesday, or Monday when a holiday falls in "
+            "the reporting week — never anything else. This is a misread date "
+            "column, not a scheduling quirk, and it would shift every release "
+            "instant in the series."
+        )
+    friday = report_date + timedelta(days=(4 - weekday) % 7)
     return datetime(friday.year, friday.month, friday.day, 15, 30, tzinfo=ET).astimezone(UTC)
+
+
+def resolve_release(report_date: date, overrides: dict | None) -> tuple[datetime, bool]:
+    """(release instant, whether it was DERIVED rather than observed).
+
+    The next-Friday rule above computes when the CFTC *normally* publishes. It
+    cannot know when the CFTC did not publish at all: during the 2018-19 federal
+    shutdown COT went dark for weeks and the backlog was released later, but the
+    rule happily stamps each of those reports three days after its own date. The
+    store then asserts that a strategy could have read January's positioning in
+    January, in the middle of the TRAINING split, when nobody saw it until
+    March.
+
+    `cot_release_overrides` in config/macro.yaml is where a verified real
+    release date goes. Values are ET wall-clock, the same clock as the rule, so
+    an override reads exactly like the release it replaces.
+
+    `release_derived` then rides in the payload for the same reason
+    `nonrept_derived` does: a computed value cannot corroborate anything, and a
+    reader deciding whether to trust a positioning timestamp should be able to
+    tell one that was observed from one that was assumed.
+    """
+    override = (overrides or {}).get(report_date)
+    if override is None:
+        return release_utc(report_date), True
+    return _et_stamp(override), False
+
+
+def _et_stamp(value) -> datetime:
+    """An override value (date, datetime or string) as a UTC instant.
+
+    Interpreted in ET, because that is the clock the CFTC publishes on and the
+    clock the rule above uses; a bare date means the standard 15:30 release.
+    """
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if isinstance(value, datetime):
+        naive = value.replace(tzinfo=None)
+        if naive == datetime(naive.year, naive.month, naive.day):
+            naive = naive.replace(hour=15, minute=30)
+    elif isinstance(value, date):
+        naive = datetime(value.year, value.month, value.day, 15, 30)
+    else:
+        raise ValueError(
+            f"cot_release_overrides value {value!r} is not a date or timestamp"
+        )
+    return naive.replace(tzinfo=ET).astimezone(UTC)
 
 
 def resolve_markets(names: set[str], contracts: list[str], scope: str) -> list[str]:
@@ -78,9 +158,14 @@ def resolve_markets(names: set[str], contracts: list[str], scope: str) -> list[s
     return found
 
 
-def events_from_frame(df: pd.DataFrame, contracts: dict[str, str]) -> list[MacroEvent]:
+def events_from_frame(df: pd.DataFrame, contracts: dict[str, str],
+                      overrides: dict | None = None) -> list[MacroEvent]:
     """Pure parse step, split out from the network call so it can be unit-tested
-    offline against a small hand-built frame."""
+    offline against a small hand-built frame.
+
+    `overrides` is config/macro.yaml's `cot_release_overrides` — report dates
+    whose real publication instant is known and differs from the normal Friday.
+    """
     # The raw CFTC file carries TWO date columns: one '...YYMMDD' and one
     # '...YYYY-MM-DD'. The ISO one is mandatory here — parsing the YYMMDD column
     # as a date silently yields 1970 for every single row, which would then make
@@ -148,6 +233,7 @@ def events_from_frame(df: pd.DataFrame, contracts: dict[str, str]) -> list[Macro
                 nr_net, nr_derived = _nonreportable_net(
                     nr_long, nr_short, _sub(nc_long, nc_short), _sub(c_long, c_short)
                 )
+                release, release_derived = resolve_release(report_date, overrides)
                 events.append(
                     MacroEvent(
                         source="cftc_cot",
@@ -157,11 +243,15 @@ def events_from_frame(df: pd.DataFrame, contracts: dict[str, str]) -> list[Macro
                         country="US",
                         event_ts_utc=datetime(report_date.year, report_date.month,
                                               report_date.day, tzinfo=UTC),
-                        release_ts_utc=release_utc(report_date),
+                        release_ts_utc=release,
                         impact=None,  # positioning is context, not a scheduled shock
                         payload={
                             "report_date": report_date.isoformat(),
                             "configured_as": configured,
+                            # True = computed from the next-Friday rule, so it
+                            # cannot know about a week the CFTC did not publish.
+                            # See resolve_release().
+                            "release_derived": release_derived,
                             "noncomm_net": _sub(nc_long, nc_short),
                             "noncomm_long": nc_long,
                             "noncomm_short": nc_short,
@@ -316,7 +406,24 @@ def fetch(config: dict, raw_dir: Path) -> list[MacroEvent]:
             log.warning("COT %s fetch failed: %s", year, exc)
     if not frames:
         return []
-    return events_from_frame(pd.concat(frames, ignore_index=True), contracts)
+    overrides = _normalize_overrides(config.get("cot_release_overrides") or {})
+    return events_from_frame(pd.concat(frames, ignore_index=True), contracts, overrides)
+
+
+def _normalize_overrides(raw: dict) -> dict[date, object]:
+    """Override keys as `date` objects, whatever yaml turned them into."""
+    out: dict[date, object] = {}
+    for key, value in raw.items():
+        if isinstance(key, datetime):
+            key = key.date()
+        elif isinstance(key, str):
+            key = date.fromisoformat(key)
+        elif not isinstance(key, date):
+            raise ValueError(
+                f"cot_release_overrides key {key!r} is not a date (use YYYY-MM-DD)"
+            )
+        out[key] = value
+    return out
 
 
 # --- column plumbing ---------------------------------------------------------

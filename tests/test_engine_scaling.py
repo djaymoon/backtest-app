@@ -138,8 +138,24 @@ def test_released_returns_a_slice_not_a_copy() -> None:
     feed = Feed({"M1": _candles(500)}, entry_tf="M1")
     macro = MacroFeed(_events(500), feed)
 
-    view, _ = macro._view(None, None, None)
+    view, _, _ = macro._view(None, None, None)
     got = macro.released(400)
     assert len(got) > 0
     assert got["actual"].to_numpy().base is not None, "released() copied its rows"
     assert np.shares_memory(got["actual"].to_numpy(), view["actual"].to_numpy())
+
+
+def test_upcoming_returns_a_slice_not_a_copy() -> None:
+    """The forward view has the same obligation, and it did NOT meet it: it
+    copied its window and nulled `actual` on every bar. That was survivable
+    while one column was being masked; masking the payload too would have added
+    a json round-trip per bar. Both are now done once, at construction, so
+    upcoming() is an iloc slice of a cached masked frame — same shape as
+    released(), for the same reason."""
+    feed = Feed({"M1": _candles(500)}, entry_tf="M1")
+    macro = MacroFeed(_events(500), feed)
+
+    _, ahead, _ = macro._view(None, None, None)
+    got = macro.upcoming(100, pd.Timedelta(days=365))
+    assert len(got) > 0
+    assert np.shares_memory(got["forecast"].to_numpy(), ahead["forecast"].to_numpy())

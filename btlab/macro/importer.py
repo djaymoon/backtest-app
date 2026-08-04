@@ -250,6 +250,63 @@ def check_rekeyed_calendar(new: pd.DataFrame, existing: pd.DataFrame) -> None:
         )
 
 
+def check_rekeyed_cot(new: pd.DataFrame, existing: pd.DataFrame) -> None:
+    """Refuse a MERGE that would duplicate corrected COT releases.
+
+    The same failure as check_rekeyed_calendar, from the other timestamp.
+    `release_ts_utc` is also part of the dedup key, and a COT release instant is
+    DERIVED (the CFTC's files record only the report's as-of date), so any
+    correction to that derivation — the Monday-dated reports, the shutdown
+    backlogs in cot_release_overrides — changes the key of every row it touches.
+    A merge then ADDS the corrected row and KEEPS the wrong one, leaving two
+    releases for one report: the strategy sees the report twice, and the earlier
+    of the two is the look-ahead the correction existed to remove.
+
+    Detectable without knowing what changed, because COT has a property the
+    calendar does not: one report date is published exactly once. A calendar
+    period legitimately carries several releases (flash, then final — 10,158 of
+    them, which is why both timestamps are in the key at all), so this check
+    would be nonsense there. For COT, two release instants against one report
+    date means one of them is stale.
+    """
+    def keyed(df: pd.DataFrame) -> pd.DataFrame:
+        cot = df[df["kind"] == "cot"]
+        if cot.empty:
+            return cot
+        out = cot[["source", "scope", "key", "country", "event_ts_utc"]].copy()
+        out["release_ts_utc"] = pd.to_datetime(cot["release_ts_utc"], utc=True)
+        out["event_ts_utc"] = pd.to_datetime(cot["event_ts_utc"], utc=True)
+        return out
+
+    old, incoming = keyed(existing), keyed(new)
+    if old.empty or incoming.empty:
+        return
+
+    on = ["source", "scope", "key", "country", "event_ts_utc"]
+    both = incoming.merge(old, on=on, suffixes=("_new", "_old"))
+    moved = both[both["release_ts_utc_new"] != both["release_ts_utc_old"]]
+    if moved.empty:
+        return
+
+    sample = moved.drop_duplicates("event_ts_utc").head(3)
+    lines = [
+        f"    report {r.event_ts_utc.date()}: stored {r.release_ts_utc_old} "
+        f"-> incoming {r.release_ts_utc_new}"
+        for r in sample.itertuples()
+    ]
+    raise SystemExit(
+        f"macro import aborted: {len(moved)} COT row(s) carry a DIFFERENT "
+        "release instant than the store does.\n"
+        + "\n".join(lines)
+        + "\n  release_ts_utc is part of the dedup key, so merging would add the "
+        "corrected rows beside the stale ones rather than replacing them — one "
+        "report, two releases, and the earlier one is a look-ahead.\n"
+        "  Re-run with --replace to rebuild the store from the corrected "
+        "derivation. Note --replace rebuilds from EVERY source in this run, so "
+        "run it without --sources unless you mean to drop the others."
+    )
+
+
 def import_macro(
     sources: list[str] | None = None,
     *,
@@ -274,6 +331,7 @@ def import_macro(
     if store.exists() and not replace:
         existing = pd.read_parquet(store)
         check_rekeyed_calendar(new, existing)
+        check_rekeyed_cot(new, existing)
     check_collisions(combine(new, existing), allow=allow_collisions)
     merged = merge(new, existing)
     if merged.empty:

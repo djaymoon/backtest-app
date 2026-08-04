@@ -56,7 +56,12 @@ from dashboard import layout, theme
 from dashboard.common import cot_df, macro_df
 
 PAGE_ROWS = 250
-COT_ROWS = 26  # ~six months of weekly reports
+# One year of weekly reports. The natural page for this card is a year because
+# Year is the filter above it: at the old 26 (~six months), selecting 2025 gave
+# 52 matching reports and showed the newest half, with nothing on screen saying
+# the rest existed. Paged with the same "Load N older" control as the events
+# table, so a multi-year selection walks back rather than being truncated.
+COT_ROWS = 52
 # Above this many COT scopes in view, show only the comparison card and let the
 # scope filter ask for a history. Seven full histories is ~180 rows of table.
 COT_DETAIL_MAX = 2
@@ -141,7 +146,7 @@ def macro_page() -> None:
         ])
 
         state = {"scope": [], "kind": [], "impact": [], "year": [],
-                 "month": None, "limit": PAGE_ROWS}
+                 "month": None, "limit": PAGE_ROWS, "cot_limit": COT_ROWS}
 
         @ui.refreshable
         def render() -> None:
@@ -169,23 +174,33 @@ def macro_page() -> None:
                 return
 
             _render_coverage(view)
-            _render_cot(view)
+            _render_cot(view, state["cot_limit"], on_cot_more)
             _render_table(view, state["limit"], _period_label(state), on_more)
+
+        def reset_paging() -> None:
+            """Both tables go back to page one when the filter changes — a limit
+            carried across a filter change would silently deepen the next view."""
+            state["limit"] = PAGE_ROWS
+            state["cot_limit"] = COT_ROWS
 
         def on_change(key: str):
             def handler(e) -> None:
                 state[key] = e.value or []
-                state["limit"] = PAGE_ROWS
+                reset_paging()
                 render.refresh()
             return handler
 
         def on_month(month: int | None) -> None:
             state["month"] = month
-            state["limit"] = PAGE_ROWS
+            reset_paging()
             render.refresh()
 
         def on_more() -> None:
             state["limit"] += PAGE_ROWS
+            render.refresh()
+
+        def on_cot_more() -> None:
+            state["cot_limit"] += COT_ROWS
             render.refresh()
 
         with ui.row().classes("gap-3 w-full items-end"):
@@ -316,7 +331,7 @@ def _delta(v) -> str:
     return theme.signed_span(v, "money")
 
 
-def _render_cot(view: pd.DataFrame) -> None:
+def _render_cot(view: pd.DataFrame, limit: int, on_more) -> None:
     """COT positioning, expressed as CHANGE.
 
     The deltas come from `cot_df()`, which computes them over the whole series
@@ -337,7 +352,7 @@ def _render_cot(view: pd.DataFrame) -> None:
     _render_cot_summary(groups)
     if len(groups) <= COT_DETAIL_MAX:
         for scope, g in groups.items():
-            _render_cot_card(scope, g)
+            _render_cot_card(scope, g, limit, on_more)
 
 
 def _render_cot_summary(groups: dict[str, pd.DataFrame]) -> None:
@@ -394,8 +409,16 @@ def _render_cot_summary(groups: dict[str, pd.DataFrame]) -> None:
         ui.label(note).classes("pt-prose")
 
 
-def _render_cot_card(scope: str, g: pd.DataFrame) -> None:
-    shown = g.head(COT_ROWS)
+def _render_cot_card(scope: str, g: pd.DataFrame, limit: int, on_more) -> None:
+    """The full weekly history for one scope, newest first, paged.
+
+    `g` is already cut to the page's filters, so selecting 2025 means this is
+    that year's 52 reports and the paging walks a multi-year selection back
+    rather than truncating it. The stats row above the table always describes
+    the LATEST report in the filtered range, not the newest row on the current
+    page, so paging deeper never changes what the headline numbers refer to.
+    """
+    shown = g.head(limit)
     latest = g.iloc[0]
     oi = latest["open_interest"]
     share = (latest["noncomm_net"] / oi
@@ -448,6 +471,9 @@ def _render_cot_card(scope: str, g: pd.DataFrame) -> None:
 
         ui.html(f'<table class="pt-table"><thead>{header}</thead>'
                 f'<tbody>{"".join(body)}</tbody></table>')
+        if len(shown) < len(g):
+            older = min(COT_ROWS, len(g) - len(shown))
+            theme.mono_button(f"Load {older:,} older", on_more, marker="cot-more")
 
         note = ("Δ is the change from the previous report, computed from the stored "
                 "levels — green is more contracts, red is fewer, not profit. NC is "
@@ -504,7 +530,7 @@ def _render_table(view: pd.DataFrame, limit: int, period: str, on_more) -> None:
                 f'<tbody>{"".join(rows)}</tbody></table>')
         if len(recent) < len(view):
             older = min(PAGE_ROWS, len(view) - len(recent))
-            theme.mono_button(f"Load {older:,} older", on_more)
+            theme.mono_button(f"Load {older:,} older", on_more, marker="events-more")
         ui.label(
             "Released is when a figure became public; period is the interval it "
             "describes. Everything here — sort, year, month — cuts on released, "

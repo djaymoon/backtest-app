@@ -5,6 +5,8 @@ it never sees an unreleased number. These tests pin both edges of that boundary
 and the masking of `actual` on scheduled-but-unreleased events.
 """
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -24,8 +26,16 @@ def _candles(times):
     })
 
 
-def _macro(rows):
-    """rows: (release_time, event_time, scope, key, impact, actual) tuples."""
+def _macro(rows, payload=None):
+    """rows: (release_time, event_time, scope, key, impact, actual) tuples.
+
+    The default payload carries BOTH halves of the distinction upcoming() has
+    to make — `time_mode` is schedule metadata and survives the forward view,
+    `revised_previous` is a published number and must not. This used to be a
+    flat `"{}"`, and that is precisely why the payload leak went unnoticed for
+    the life of the layer: a fixture that cannot express a distinction cannot
+    guard it.
+    """
     df = pd.DataFrame(rows, columns=["release_time", "event_time", "scope", "key",
                                      "impact", "actual"])
     df["release_time"] = pd.to_datetime(df["release_time"])
@@ -35,8 +45,27 @@ def _macro(rows):
     df["country"] = "US"
     df["forecast"] = 1.0
     df["previous"] = 2.0
-    df["payload"] = "{}"
+    df["payload"] = payload or json.dumps({"time_mode": "fixed",
+                                           "revised_previous": "1.9"})
     return df[MACRO_COLUMNS]
+
+
+def _cot(rows):
+    """The same, shaped like a real COT row: no `actual`, everything in payload.
+
+    That shape IS the bug — masking `actual` alone leaves a COT report fully
+    readable before the CFTC published it, because COT never populates
+    `actual` in the first place.
+    """
+    df = _macro(rows, payload=json.dumps({"noncomm_net": 182070.0,
+                                          "comm_net": -212309.0,
+                                          "open_interest": 384603.0}))
+    df["source"] = "cftc_cot"
+    df["kind"] = "cot"
+    df["actual"] = np.nan
+    df["forecast"] = np.nan
+    df["previous"] = np.nan
+    return df
 
 
 @pytest.fixture
@@ -86,6 +115,69 @@ def test_upcoming_masks_the_actual_value(feed) -> None:
     # forecast/previous are genuinely public in advance and stay intact
     assert ahead["forecast"].notna().all()
     assert ahead["previous"].notna().all()
+
+
+def _payload(frame, i=0) -> dict:
+    return json.loads(frame["payload"].iloc[i])
+
+
+def test_upcoming_masks_the_whole_cot_payload(feed) -> None:
+    """REGRESSION, and the reason this whole guard needed widening.
+
+    A COT row has NO `actual` — every number lives in `payload` — so masking
+    `actual` alone was a complete no-op for positioning. `macro_ahead` returned
+    noncomm_net, comm_net and open_interest for a report the CFTC had not yet
+    published: a three-day look-ahead on the one series the two-timestamp
+    layer exists for. The old fixture flattened every payload to "{}", so no
+    test could see it.
+    """
+    events = _cot([("2020-01-03 20:30", "2019-12-31 00:00", "XAU", "COT", None, np.nan)])
+    mf = MacroFeed(events, feed)
+
+    ahead = mf.upcoming(0, pd.Timedelta(days=2))
+    assert ahead["key"].tolist() == ["COT"]          # the SCHEDULE is public
+    assert _payload(ahead) == {}, "unpublished positioning leaked through payload"
+
+    # and the real numbers are still there once it has actually been released
+    assert _payload(mf.released(2))["noncomm_net"] == 182070.0
+
+
+def test_upcoming_keeps_schedule_metadata_but_not_published_values(feed) -> None:
+    """The masking is a whitelist, not a blanket null: `time_mode` says whether
+    a release clock is fixed or tentative, which a blackout rule legitimately
+    needs BEFORE the release. `revised_previous` is a published number."""
+    events = _macro([("2020-01-03 12:00", "2020-01-03 12:00", "USD", "NFP", "high", 250.0)])
+    mf = MacroFeed(events, feed)
+
+    ahead = _payload(mf.upcoming(0, pd.Timedelta(days=2)))
+    assert ahead == {"time_mode": "fixed"}
+
+    # released() is untouched — it returns the payload exactly as stored
+    assert _payload(mf.released(2)) == {"time_mode": "fixed", "revised_previous": "1.9"}
+
+
+def test_an_undeclared_kind_leaks_nothing(feed) -> None:
+    """Fail-closed. A kind with no SCHEDULE_SAFE_PAYLOAD_KEYS entry loses its
+    whole payload in the forward view, so a new provider cannot leak a measured
+    field by nobody having thought about it yet."""
+    events = _macro([("2020-01-03 12:00", "2020-01-03 12:00", "USD", "x", "high", 1.0)])
+    events["kind"] = "something_new"
+    mf = MacroFeed(events, feed)
+
+    assert _payload(mf.upcoming(0, pd.Timedelta(days=2))) == {}
+
+
+def test_masking_does_not_corrupt_the_stored_payload(feed) -> None:
+    """The forward frame is a separate cached copy; the caller's frame and the
+    released view must both survive a walk through the whole run."""
+    events = _cot([("2020-01-03 20:30", "2019-12-31 00:00", "XAU", "COT", None, np.nan)])
+    before = events["payload"].tolist()
+    mf = MacroFeed(events, feed)
+
+    for i in range(len(feed)):
+        mf.upcoming(i, pd.Timedelta(days=5))
+    assert events["payload"].tolist() == before          # caller's frame intact
+    assert _payload(mf.released(2))["comm_net"] == -212309.0
 
 
 def test_upcoming_respects_the_window(feed) -> None:

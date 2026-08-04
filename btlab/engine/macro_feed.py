@@ -13,15 +13,30 @@ Two distinct questions a strategy may ask, and only two:
     upcoming(i)   what is SCHEDULED TO BE PUBLISHED ahead of entry candle i's
                   close. The schedule is genuinely public in advance — everyone
                   knows NFP lands at 13:30 on Friday — so this is not
-                  look-ahead. But the NUMBER is not public, so `actual` is
-                  masked to NaN on every row this returns. That masking is the
-                  entire safety property of this method: without it, "avoid
-                  trading into NFP" quietly becomes "trade on NFP before it
-                  prints".
+                  look-ahead. But the NUMBERS are not public, so `actual` AND
+                  the measured half of `payload` are masked on every row this
+                  returns. That masking is the entire safety property of this
+                  method: without it, "avoid trading into NFP" quietly becomes
+                  "trade on NFP before it prints".
 
 `forecast` and `previous` are NOT masked on upcoming events: consensus forecasts
-are published ahead of the release and the previous print is history. Only
-`actual` is unknowable in advance.
+are published ahead of the release and the previous print is history. Only what
+the release itself measures is unknowable in advance.
+
+MASKING `actual` ALONE IS NOT ENOUGH — see SCHEDULE_SAFE_PAYLOAD_KEYS
+`actual` is where a CALENDAR figure lives. It is not where a COT figure lives:
+positioning has no single headline number, so `cot.py` records all three trader
+legs in `payload` and leaves `actual` null on every row. Masking only `actual`
+was therefore a complete no-op for COT — 4,592 of 4,592 store rows already had
+it NaN — and `macro_ahead(kind="cot")` handed a strategy `noncomm_net`,
+`comm_net` and `open_interest` for a report the CFTC had not yet published.
+Three days of look-ahead, on the one series the two-timestamp layer was built
+for in the first place.
+
+It survived because the test fixture set every payload to `"{}"`: a fixture too
+coarse to express the thing it was guarding, which is the same shape as the
+other silent-loss bugs in this layer (see PROJECT_CONTEXT.md, "a recurring
+failure mode, named"). The tests now carry real payloads.
 
 BOTH VIEWS ARE INDEXED ON release_time, NEVER event_time
 This is the whole reason the layer carries two timestamps, and the forward view
@@ -55,10 +70,60 @@ coin-flip, so it is resolved conservatively.
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 
 from btlab.macro.loader import MACRO_COLUMNS
+
+# Payload keys that describe the SCHEDULE rather than the RESULT, and so may
+# survive into the forward view. Keyed by `kind`, and the default is EMPTY:
+# a kind with no entry here loses its whole payload in upcoming().
+#
+# Fail-closed on purpose. The alternative — a blocklist of the measured fields —
+# means a provider that starts recording a new number leaks it until somebody
+# remembers to add it here, and the leak is invisible because every row still
+# looks perfect. This way a new kind (or a new field on an existing one) is
+# withheld until it is explicitly declared knowable in advance, which is the
+# same bias the rest of this layer takes.
+#
+# calendar: `time_mode` says whether the release clock is fixed or tentative,
+# which a blackout rule legitimately needs BEFORE the release (see the
+# _PAYLOAD_COLUMNS note in providers/mt5_calendar.py); `event_id` identifies the
+# scheduled event. `revision` / `revised_previous` / `value_id` describe what
+# was published, so they are stripped.
+#
+# cot: deliberately absent. Every COT payload field is a measured position.
+SCHEDULE_SAFE_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {
+    "calendar": ("time_mode", "event_id"),
+}
+
+
+def mask_payloads(frame: pd.DataFrame) -> list[str]:
+    """Payload column with everything not knowable before publication removed.
+
+    Computed ONCE per MacroFeed, not per call: json round-tripping a window on
+    every bar is exactly the per-bar cost this class already had to remove from
+    released(). Rows whose kind declares no safe keys skip the parse entirely,
+    which is every COT row.
+    """
+    out: list[str] = []
+    for kind, payload in zip(frame["kind"], frame["payload"]):
+        safe = SCHEDULE_SAFE_PAYLOAD_KEYS.get(kind, ())
+        if not safe or not isinstance(payload, str) or payload in ("", "{}"):
+            out.append("{}")
+            continue
+        try:
+            loaded = json.loads(payload)
+        except ValueError:
+            out.append("{}")  # unparseable: withhold rather than pass through
+            continue
+        if not isinstance(loaded, dict):
+            out.append("{}")
+            continue
+        out.append(json.dumps({k: loaded[k] for k in safe if k in loaded}))
+    return out
 
 
 class MacroFeed:
@@ -83,6 +148,18 @@ class MacroFeed:
             self._release_times, self._entry_closes, side="left"
         )
 
+        # The forward view's frame, masked ONCE here rather than per call.
+        # upcoming() used to `.copy()` its window and null `actual` on every
+        # bar; with payload masking added that would also mean a json
+        # round-trip per bar, which is the per-bar cost released() already had
+        # to shed. Masking the whole frame up front makes upcoming() an iloc
+        # slice of a cached frame, exactly like released(), and the two stay in
+        # lockstep because they share one set of positions (see _view).
+        ahead = self._by_release.copy()
+        ahead["actual"] = np.nan
+        ahead["payload"] = mask_payloads(self._by_release)
+        self._by_release_ahead = ahead
+
         # released() is called once or twice per bar for the whole run, so the
         # filter must not cost O(events) each time. For a given filter we cache
         # the sorted row positions matching it; a second searchsorted then turns
@@ -101,7 +178,7 @@ class MacroFeed:
         # ordering there is one set of positions to maintain, and the forward
         # window is a rank slice of the same frame instead of a per-call
         # boolean filter over the whole forward tail.
-        self._view_cache: dict[tuple, tuple[pd.DataFrame, np.ndarray]] = {}
+        self._view_cache: dict[tuple, tuple[pd.DataFrame, pd.DataFrame, np.ndarray]] = {}
 
     def __len__(self) -> int:
         return len(self._by_release)
@@ -116,7 +193,7 @@ class MacroFeed:
         Feed.visible() is — read it, do not mutate it.
         """
         count = int(self._released_counts[i])
-        view, positions = self._view(scope, impact, kind)
+        view, _, positions = self._view(scope, impact, kind)
         # positions is sorted, so this is the number of matching rows that are
         # also released — no scan over the prefix
         k = int(np.searchsorted(positions, count, side="left"))
@@ -127,7 +204,7 @@ class MacroFeed:
 
     def upcoming(self, i: int, within: pd.Timedelta, *, scope=None, impact=None,
                  kind=None) -> pd.DataFrame:
-        """Events due to be PUBLISHED in [clock, clock + within]. `actual` is masked.
+        """Events due to be PUBLISHED in [clock, clock + within], numbers masked.
 
         Use for release-avoidance filters: "is a high-impact USD print due in
         the next 4 hours?" — a question answerable in advance in real trading.
@@ -151,19 +228,16 @@ class MacroFeed:
         horizon = np.datetime64(self._clock_of(i) + pd.Timedelta(within))
         hi = int(np.searchsorted(self._release_times, horizon, side="right"))
 
-        view, positions = self._view(scope, impact, kind)
+        # the schedule is public; the numbers are not — so this slices the
+        # ALREADY-MASKED frame, whose `actual` is NaN and whose `payload` holds
+        # only the schedule-safe keys (see SCHEDULE_SAFE_PAYLOAD_KEYS)
+        _, ahead, positions = self._view(scope, impact, kind)
         # positions is sorted and indexes _by_release, so converting the two
         # absolute bounds into ranks turns the window into a slice of the
         # cached frame — no filter pass over the forward tail per bar.
         lo_rank = int(np.searchsorted(positions, count, side="left"))
         hi_rank = int(np.searchsorted(positions, hi, side="left"))
-        window = view.iloc[lo_rank:hi_rank]
-        if window.empty:
-            return window
-        # the schedule is public; the number is not
-        masked = window.copy()
-        masked["actual"] = np.nan
-        return masked
+        return ahead.iloc[lo_rank:hi_rank]
 
     def next_release(self, i: int, *, scope=None, impact=None, kind=None):
         """Release time of the next scheduled event, or None.
@@ -175,7 +249,7 @@ class MacroFeed:
         a run.
         """
         count = int(self._released_counts[i])
-        _, positions = self._view(scope, impact, kind)
+        *_, positions = self._view(scope, impact, kind)
         # positions index into _by_release (release-time order) and are sorted,
         # so the first one at or past the release cursor is the next one due
         j = int(np.searchsorted(positions, count, side="left"))
@@ -189,13 +263,15 @@ class MacroFeed:
         """Close time of entry candle i — 'now', same clock the Feed uses."""
         return pd.Timestamp(self._entry_closes[i])
 
-    def _view(self, scope, impact, kind) -> tuple[pd.DataFrame, np.ndarray]:
-        """The _by_release rows matching a filter, plus their sorted positions.
+    def _view(self, scope, impact, kind) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+        """Rows matching a filter — released form, forward form, and positions.
 
-        Both are built once per distinct filter and reused for the rest of the
-        run — the positions to locate the release boundary, the frame so that
-        returning rows costs a slice rather than a copy. Backward and forward
-        views share this, since both read the same release_time ordering.
+        All three are built once per distinct filter and reused for the rest of
+        the run: the positions to locate the release boundary, and the two
+        frames so that returning rows costs a slice rather than a copy.
+        Backward and forward views share ONE set of positions, so a filter can
+        never mean different things to released() and upcoming(); the frames
+        differ only in that the forward one has its numbers masked.
         """
         key = (_key_of(scope), _key_of(impact), _key_of(kind))
         cached = self._view_cache.get(key)
@@ -219,7 +295,9 @@ class MacroFeed:
             if kind is not None:
                 mask &= frame["kind"].isin(_as_list(kind)).to_numpy()
             positions = np.flatnonzero(mask)
-            cached = (frame.take(positions), positions)
+            cached = (frame.take(positions),
+                      self._by_release_ahead.take(positions),
+                      positions)
             self._view_cache[key] = cached
         return cached
 

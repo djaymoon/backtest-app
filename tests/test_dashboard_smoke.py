@@ -14,7 +14,7 @@ ported; see the plan file / task list for progress.
 """
 
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -237,6 +237,80 @@ async def test_macro_cot_card_shows_week_over_week_change(populated, user: User)
     # not zero — a fabricated zero would read as "traders did nothing that week"
     assert body.count("<tr><td>") == 3
     assert body.rstrip().endswith('<td class="num">—</td></tr></tbody></table>')
+
+
+LONG_COT_WEEKS = 62  # deliberately more than one page of the positioning card
+
+
+@pytest.fixture
+def long_cot(trending_store):  # noqa: F811
+    """A COT series longer than the positioning card shows in one page."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    run_batch(SMOKE)
+    start = datetime(2021, 1, 5, tzinfo=timezone.utc)
+    make_macro_store(trending_store, [
+        MacroEvent(
+            source="cftc_cot", kind="cot", scope="XAU",
+            key="GOLD - COMMODITY EXCHANGE INC.", country="US",
+            event_ts_utc=start + timedelta(weeks=w),
+            release_ts_utc=start + timedelta(weeks=w, days=3, hours=19, minutes=30),
+            payload={
+                "report_date": (start + timedelta(weeks=w)).date().isoformat(),
+                "noncomm_long": 200_000.0, "noncomm_short": 50_000.0,
+                "noncomm_net": 150_000.0 + w, "comm_long": 80_000.0,
+                "comm_short": 240_000.0, "comm_net": -160_000.0 - w,
+                "open_interest": 400_000.0,
+            },
+        )
+        for w in range(LONG_COT_WEEKS)
+    ])
+    return trending_store
+
+
+async def test_cot_card_pages_instead_of_truncating(long_cot, user: User) -> None:
+    """REGRESSION. The positioning card showed a fixed newest-N and offered no
+    way to reach the rest, so a year-filtered view silently hid half its own
+    reports — 52 weekly reports in 2025, 26 on screen, and nothing saying the
+    other 26 existed. The events table below it has always had this control; the
+    COT card did not.
+
+    Asserted on the mechanism rather than the page size, so tuning COT_ROWS is
+    not a test change: the first page must be a PROPER subset, the control must
+    be offered, and using it must reach the whole series.
+    """
+    # the contract name scopes these to the POSITIONING card. A bare
+    # "NEWEST n OF n" also matches the events card's header, which counts the
+    # same rows and reaches its full total on the first render — awaiting that
+    # returns instantly and the assertions below then read a card that never
+    # refreshed, so a broken pager passes.
+    key = "GOLD - COMMODITY EXCHANGE INC."
+
+    def history() -> str:
+        return next(str(e.content) for e in user.find(ui.html).elements
+                    if "NC LONG" in str(e.content))
+
+    def has_more() -> bool:
+        # user.find() RAISES on no match rather than returning an empty set, so
+        # absence has to be caught rather than asserted on .elements
+        try:
+            return bool(user.find(marker="cot-more").elements)
+        except AssertionError:
+            return False
+
+    await user.open("/macro")
+    first_page = history().count("<tr><td>")
+    assert 0 < first_page < LONG_COT_WEEKS, "the card is not paging at all"
+    # the header states the cut, so a truncated view says so out loud
+    await user.should_see(content=f"{key} · NEWEST {first_page} OF {LONG_COT_WEEKS}")
+    assert has_more(), "no way to reach the rest of the series"
+
+    user.find(marker="cot-more").click()
+    await user.should_see(content=f"{key} · NEWEST {LONG_COT_WEEKS} OF {LONG_COT_WEEKS}")
+    assert history().count("<tr><td>") == LONG_COT_WEEKS
+
+    # nothing left to load, so the control goes away rather than lying
+    assert not has_more()
 
 
 def _cot_series(scope: str, key: str, base: float):

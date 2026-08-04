@@ -155,7 +155,12 @@ written to disk; the engine never needs the dashboard.
   agency publishes two reference periods at once (the BEA's Feb+Mar 2019 PCE
   after the shutdown, Japan's MOF holiday double-weeks), and those rows then
   collided on the dedup key and one was destroyed. `verify.py` is the
-  post-import check. Store is UTC; `config/macro.yaml`'s `broker_timezone`
+  post-import check. `positioning.py` is the read-side counterpart: it unpacks
+  COT's `payload` into numeric columns and adds week-over-week deltas, and it
+  lives here rather than in the dashboard so the engine and the viewer read one
+  set of numbers (it is a LOAD-time helper — it parses json per row, so call it
+  once on what `load_macro()` returns, never inside `on_bar`).
+  Store is UTC; `config/macro.yaml`'s `broker_timezone`
   bridges it to broker-time candles at exactly one point.
   `tools/export_calendar.mq5` is stage one and lives in the repo precisely
   because it once did not, and the missing column could not be added.
@@ -204,8 +209,15 @@ written to disk; the engine never needs the dashboard.
    release time is **strictly before** the current candle's close (strict,
    because the engine fills at the next candle's open, whose timestamp equals
    that close). `MacroFeed.upcoming()` may look at the *schedule* ahead — that is
-   genuinely public — but **masks `actual` to NaN**; without that masking,
-   "avoid trading into NFP" silently becomes "trade on NFP before it prints".
+   genuinely public — but **masks `actual` AND the measured half of `payload`**;
+   without that masking, "avoid trading into NFP" silently becomes "trade on NFP
+   before it prints". Masking `actual` alone is NOT enough: COT has no `actual`
+   at all (null on all 4,592 rows — the three trader legs live in `payload`), so
+   for the one source this layer was built for the mask was a complete no-op and
+   `macro_ahead(kind="cot")` returned unpublished positioning. Payload masking is
+   a fail-closed whitelist, `SCHEDULE_SAFE_PAYLOAD_KEYS`: a kind with no entry
+   loses its whole payload, so a new provider cannot leak a measured field by
+   nobody having thought about it yet.
    **Both views index `release_time`, never `event_time`**, and cut the same
    ordering at the same cursor, so they partition the universe with no gap. For
    calendar rows the two columns are equal and the choice is invisible; for COT
@@ -349,6 +361,22 @@ written to disk; the engine never needs the dashboard.
   substring**, and a renamed contract lists all its historical names. Substring
   matching catches "MICRO GOLD" under "GOLD" and the ICE contract under NYMEX
   WTI; those collide on the dedup key and silently overwrite each other.
+- **A COT release instant is DERIVED, and the derivation cannot see an outage.**
+  The CFTC's files record the report's as-of date and nothing about publication,
+  so `providers/cot.py` computes "the Friday of the following week" — advance to
+  the next Friday, never `+3 days`, because 42 reports are dated Monday
+  (holiday weeks) and `+3` puts those on a Thursday, a day early. What the rule
+  cannot know is a week the agency was shut: two federal lapses (2018-19, 2025)
+  suspended COT and the backlog came out weeks later, on Mondays/Tuesdays/
+  Wednesdays. `cot_release_overrides` in `config/macro.yaml` carries those
+  verified dates (23 report dates × 7 scopes = 161 rows, up to **50 days** of
+  look-ahead removed), sourced from CFTC press releases 7864-19 and 9147-25.
+  Every row records `release_derived`, so a computed instant is distinguishable
+  from a declared one, and `verify.py` check 7 holds only the DERIVED ones to
+  the Friday rule — a declared release is by definition one that broke it.
+  Correcting a release **re-keys the row** (`release_ts_utc` is in `DEDUP_KEYS`),
+  so `check_rekeyed_cot` refuses a merge that would leave one report with two
+  releases; use `--replace`.
 - Trade `overlays` (recorded on `EntrySignal`) follow the shape documented in
   `dashboard/pages/trade_inspector.py` — boxes `{top, bottom, from, to, label}`,
   lines `{price, label}`.

@@ -1,6 +1,6 @@
 # Backtest Lab — Project Context
 
-**Last updated: 2026-08-04**
+**Last updated: 2026-08-05**
 
 The living record of this project: what was decided, what exists, and what is
 next. Copy this whole file into the Claude chat project to re-sync it.
@@ -132,6 +132,8 @@ tools/export_calendar.mq5 (inside MT5)
                       ->  data/macro/events.parquet   (one canonical store)
                       ->  btlab/macro/loader.py       (split-aware)
                       ->  btlab/engine/macro_feed.py  (release-time gate)
+
+btlab/macro/positioning.py  (read side: payload -> numbers, + weekly deltas)
 ```
 
 Stage one lives in the repo because it once did not, and that cost data: the
@@ -154,8 +156,17 @@ exactly where look-ahead bias lives. Consequences baked into the code:
   current candle's close (strict, because the engine fills at the next candle's
   open, whose timestamp equals that close).
 - `MacroFeed.upcoming()` may see the *schedule* ahead — genuinely public — but
-  **masks `actual` to NaN**. Without that, "avoid trading into NFP" silently
-  becomes "trade on NFP before it prints".
+  **masks `actual` AND the measured half of `payload`**. Without that, "avoid
+  trading into NFP" silently becomes "trade on NFP before it prints". Fixed
+  2026-08-05: masking `actual` alone was a **complete no-op for COT**, whose
+  `actual` is null on all 4,592 rows because the three trader legs live in
+  `payload` — so `macro_ahead(kind="cot")` returned the entire unpublished
+  positioning report, three days early, every week. Payload masking is a
+  fail-closed whitelist (`SCHEDULE_SAFE_PAYLOAD_KEYS`): calendar keeps
+  `time_mode` and `event_id`, a kind with no entry keeps nothing, so a new
+  provider cannot leak a measured field by nobody having thought about it.
+  Both frames are now masked once at construction and sliced per bar, so the
+  forward view costs what the backward one does.
 - **Both views index `release_time`, never `event_time`**, and cut the same
   ordering at the same cursor, so they partition the universe with no gap. Fixed
   2026-08-03: the forward view used to index `event_time`, which is identical
@@ -278,15 +289,46 @@ COT rows carry a *reported* nonreportable leg, because a derived one means the
 CFTC columns were not found, which silently disables the zero-sum check in the
 same instant it introduces the mis-parse that check exists to catch.
 
-**A recurring failure mode, named.** Four bugs found on 2026-08-03 were the same
-shape: a representation too coarse to hold a distinction the data actually
-makes. A test fixture where `event_time == release_time` (so it could not
-express the thing it guarded); a substring match that could not separate `(All)`
-from `(Old)`/`(Other)`; a sort key that revisions tie on; a dedup key holding
-only the release instant. Nothing raises in any of them, because every
-individual row is perfect. Worth checking for deliberately when adding anything
-to this layer — and it applies directly to hand-marked fixtures for
-`docs/definitions.md`.
+**A COT release instant is DERIVED, and a derivation cannot see an outage.**
+The CFTC's files record the report's as-of date and nothing about publication,
+so `release_ts_utc` is computed: the Friday of the following week. Two things
+were wrong with that (both fixed 2026-08-05). It was written as `report + 3
+days`, which assumes every report is dated Tuesday — 42 are dated **Monday**,
+because the CFTC moves the snapshot back when a holiday falls in the reporting
+week, and `+3` put those releases on a **Thursday**, a day early. And no rule
+can know about a week the agency was shut: both federal lapses in range
+(2018-12-22..2019-01-25 and 2025-10-01..2025-11-12) suspended COT and released
+the backlog weeks later. The 2018-12-24 report was stamped public on 2018-12-27
+and actually printed **2019-02-01** — 36 days of look-ahead in the *training*
+split; the 2025-09-30 report was 47 days early, in *holdout*.
+`cot_release_overrides` in `config/macro.yaml` now carries all 23 corrected
+dates, sourced from CFTC press releases 7864-19 (2019, Tue/Fri cadence pinned
+at both ends) and 9147-25 (2025, the CFTC's own table). Both chains close on a
+*derived* row at exactly 3 days, i.e. the corrections end precisely where the
+normal schedule resumes. Every row records `release_derived`; 161 declared,
+4,431 derived. Correcting a release **re-keys the row** (`release_ts_utc` is in
+`DEDUP_KEYS`), so `check_rekeyed_cot` refuses a merge that would leave one
+report with two releases — the identical failure `check_rekeyed_calendar`
+already guarded from the other timestamp. Scoped to COT deliberately: a calendar
+period legitimately carries several releases, so the same signature there is
+data.
+
+**`verify.py` now runs seven checks.** Check 7 is the COT release schedule, and
+the split inside it is the point: only **derived** releases are held to the
+Friday rule, because a declared release is by definition one the CFTC did not
+publish on schedule — the backlogs came out on Mondays, Tuesdays and Wednesdays.
+The first version asserted "always Friday" and flagged 98 correct rows.
+
+**A recurring failure mode, named.** Five bugs now share one shape: a
+representation too coarse to hold a distinction the data actually makes. A test
+fixture where `event_time == release_time` (so it could not express the thing it
+guarded); a substring match that could not separate `(All)` from
+`(Old)`/`(Other)`; a sort key that revisions tie on; a dedup key holding only the
+release instant; and — 2026-08-05 — a forward view that masked `actual` when the
+data it was protecting lives in `payload`, backed by a fixture that set every
+payload to `"{}"`. Nothing raises in any of them, because every individual row is
+perfect. Worth checking for deliberately when adding anything to this layer — and
+it applies directly to hand-marked fixtures for `docs/definitions.md`.
 
 ---
 
@@ -327,17 +369,19 @@ construction — in that order.
 | Layer | Path | Status |
 |---|---|---|
 | Data | `btlab/data/` | ✅ two providers (MT5 `importer.py`, Dukascopy `dukascopy.py`) → canonical parquet, `resample.py` for M1→higher TFs, validation/quarantine, split-aware `loader.py` (the only data API) |
-| Macro | `btlab/macro/` | ✅ importer + 2 providers + canonical store + split-aware loader + `verify.py` |
+| Macro | `btlab/macro/` | ✅ importer + 2 providers + canonical store + split-aware loader + `positioning.py` (shared read side) + `verify.py` (7 checks) |
 | Engine | `btlab/engine/` | ✅ event loop, multi-TF feed, macro feed, broker (fills/SL/TP/MAE/MFE), cash cost model, metrics, registry |
 | Results | `btlab/results/` | ✅ `runs.sqlite` (full metadata incl. `macro_spec`) + per-run trades/equity parquet; `runner.py` is the only writer |
 | Strategies | `strategies/` | ⚠️ only `ma_cross` (the engine self-test — not a trading idea) |
 | Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
 | Concepts | `btlab/concepts/` | 🚫 blocked — waiting on `docs/definitions.md` |
 
-**Tests:** ✅ **336 passed** (`python -m pytest tests -q`). Was 127 four
+**Tests:** ✅ **367 passed** (`python -m pytest tests -q`). Was 127 five
 syncs ago; `test_resample.py` and `test_dukascopy.py` took it to 165, the macro
-COT/perf/dashboard work to 183, and the measured-spread cost model and its
-follow-ups the rest. Dashboard tests use
+COT/perf/dashboard work to 183, the measured-spread cost model and its
+follow-ups to 336, and the COT causality audit the last 30
+(`test_macro_cot_release.py`, `test_macro_positioning.py`, plus the payload-leak
+regressions). Dashboard tests use
 `nicegui.testing.User`, which actually executes `dashboard/app.py` per test —
 real render/exception coverage, not an HTTP-200 check.
 
@@ -364,8 +408,9 @@ real render/exception coverage, not an HTTP-200 check.
   half-spread), correlation **0.999999895**, and the independently measured
   spread median is 0.327. Three separate measurements agreeing. H1 rebuilt from
   the stored M1 matches the stored H1 to 0.0000000000.
-- **Macro:** 136,875 events, 2014-01 → 2026-12.
-  `mt5_calendar` 132,283 (kind `calendar`) · `cftc_cot` 4,592 (kind `cot`).
+- **Macro:** 179,826 events, 2013-07 → 2027-01 (verified 2026-08-05, sha256
+  `47b2870e…`). `mt5_calendar` 175,234 (kind `calendar`) · `cftc_cot` 4,592
+  (kind `cot`).
   - Calendar scopes: AUD CAD CHF EUR GBP JPY NZD USD.
   - **COT scopes (expanded 2026-08-01): XAU · DXY · GBP · EUR · SPX · NDX · WTI**
     — 656 weekly reports each, 2014-01-07 → 2026-07-28, no gaps in any year.
@@ -410,6 +455,13 @@ real render/exception coverage, not an HTTP-200 check.
   scope, latest report each), per-scope weekly histories once the filter narrows
   to ≤2 scopes, a `kind` filter and column, and coverage indexed on
   (scope, kind) so a dual-kind scope like GBP shows both series separately.
+  The per-scope history is **paged one year (52 reports) at a time**, with the
+  same "Load N older" control the events table uses. It was a fixed newest-26
+  cut until 2026-08-05, which hid half of any year-filtered view — XAU + 2025
+  is 52 reports and showed 26 — with nothing on screen saying the rest existed.
+  Note the events table still renders COT rows as "—" under
+  ACTUAL/FORECAST/PREVIOUS: those are calendar concepts and no COT row carries
+  any of them, which is why the positioning cards exist above it.
   There is deliberately **no Source filter** — source and kind partition the
   store identically (`mt5_calendar`↔`calendar`, `cftc_cot`↔`cot`), and kind is
   the one that survives because it is what a strategy declares via
@@ -487,7 +539,9 @@ real render/exception coverage, not an HTTP-200 check.
 
 1. **No peeking** — splits physically truncate; holdout needs an explicit flag.
 2. **Closed candles only** — `Feed.visible(tf, i)`.
-   2b. **Released macro only** — strict release-time gate; `upcoming()` masks `actual`.
+   2b. **Released macro only** — strict release-time gate; `upcoming()` masks
+   `actual` **and the measured half of `payload`** (fail-closed whitelist —
+   masking `actual` alone protected nothing on COT).
 3. **Worst-case fills** — next candle's open; SL before TP.
 4. **Known-answer self-test** — `tests/test_selftest_ma_cross.py` asserts
    hand-calculated numbers. If an engine change breaks it, *the engine is wrong*.
@@ -506,7 +560,25 @@ real render/exception coverage, not an HTTP-200 check.
 
 ## Part 6 — What's next
 
-The critical path is still **yours, not the code's**.
+**The immediate next phase is a COT regime system** — direction given
+2026-08-05: *commercial net, roughly 6-week change*. Not yet designed (measure,
+lookback, scoring, and how a strategy consumes it are all open). The 2026-08-05
+session was the readiness work for it: the COT data is now causal, and
+`btlab/macro/positioning.py` is the accessor a regime layer would build on.
+
+One question that phase has to answer: `with_deltas` diffs against the previous
+row *in the frame it is given*. The dashboard passes the whole store, so every
+delta is real; a backtest passes a frame already truncated at the split
+boundary, so its first rows' deltas are NaN even though those weeks were
+genuinely public. How much pre-split history does a 6-week change need before
+its first honest verdict? Reaching outside the split to fill it in is what
+invariant 1 forbids, so this is left to the caller on purpose.
+
+Locate it on the Multifactor Machine before building: a positioning regime is a
+derived **data + signals** feature today, and it becomes the first real step
+into **alpha forecasts** the moment it scores rather than gates.
+
+The rest of the critical path is still **yours, not the code's**.
 
 1. **Write `docs/definitions.md`** — the immediate focus, in a dedicated chat.
    Mathematical, serializable definitions of FVG, supply/demand zones, structure
@@ -516,10 +588,9 @@ The critical path is still **yours, not the code's**.
    tested, not after.
 3. ~~Import lower-timeframe data~~ ✅ **done 2026-08-01.** Intraday data is no
    longer the blocker for concept work — `docs/definitions.md` is.
-4. **Commit the working tree** — the dashboard/COT files from 2026-07-31 plus
-   the whole Dukascopy provider. Note `.gitignore` was updated first: the raw M1
-   exports (273.8 MB each) and `M1.parquet` (124.8 MB) exceed GitHub's 100 MB
-   per-file limit and are now excluded; H1-and-up stay tracked.
+4. **Merge `macro-layer-audit-2026-08-03` into `main`** — it is now 5 commits
+   ahead and has never been merged, while `main` still sits at the costs work.
+   Worth resolving before the regime branch stacks on top of it.
 5. ~~Remove `dashboard_streamlit_backup/`~~ ✅ **done 2026-08-04.** NiceGUI
    confirmed good over several syncs; the Streamlit copy is deleted.
 6. ~~Re-import the macro store~~ ✅ **done 2026-08-03.** 4,592/4,592 COT rows
@@ -535,6 +606,15 @@ The critical path is still **yours, not the code's**.
    residual groups (3 same-instant revision artifacts, 1 MT5 duplicate pair
    differing only in `value_id`). If that count ever moves off 4, look at it
    rather than re-passing the flag.
+8. ~~Re-import after the COT release fix~~ ✅ **done 2026-08-05.** Rebuilt with
+   `--replace --allow-collisions`: same 179,826 rows and the same per-source
+   counts, so only the release timestamps moved. New sha256 `47b2870e…`; **no
+   recorded run is invalidated** (all four runs are `ma_cross` with
+   `macro_spec: None`). Verifier exits 0 — anchor 99.9%, chain 0.01%, zero-sum
+   exact, and all 4,431 derived COT releases now land on a Friday.
+   **A COT-only re-import now needs `--replace` too**, not a merge: corrected
+   release instants re-key the rows, and `check_rekeyed_cot` will refuse the
+   merge rather than leave one report carrying two releases.
 
 After definitions: first real strategy end to end, following the definitions doc
 exactly, killed rather than tuned if it fails validation.

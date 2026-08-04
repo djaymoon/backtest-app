@@ -7,7 +7,6 @@ nothing here hardcodes a color.
 """
 
 import functools
-import json
 import math
 import time
 
@@ -17,6 +16,7 @@ from nicegui import ui
 
 from btlab.results.store import list_runs, load_run
 from btlab.engine.metrics import monthly_returns
+from btlab.macro import positioning
 from btlab.macro.loader import load_macro
 from dashboard import theme
 from dashboard.theme import TOKENS
@@ -64,60 +64,25 @@ def macro_df() -> pd.DataFrame:
     return load_macro("display")
 
 
-COT_FIELDS = ("noncomm_long", "noncomm_short", "noncomm_net",
-              "comm_long", "comm_short", "comm_net",
-              # the third leg — small traders, the residual that closes the
-              # book (noncomm + comm + nonrept == 0). NaN for rows imported
-              # before the field existed; re-run the macro importer to backfill.
-              "nonrept_long", "nonrept_short", "nonrept_net",
-              "open_interest")
-
-
-def _payload(value) -> dict:
-    try:
-        loaded = json.loads(value) if isinstance(value, str) else value
-    except (TypeError, ValueError):
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
-
-
 @_ttl_cache(60)
 def cot_df() -> pd.DataFrame:
     """COT rows with the payload expanded and WEEK-OVER-WEEK CHANGE added.
 
-    The store holds position LEVELS, but a COT report is read as a change —
-    "what did traders do this week" — so the deltas are computed here. They are
-    computed over the FULL series BEFORE any page filter is applied: diffing a
-    filtered view would invent a wrong number for the first row of every window
-    (its true predecessor having just been filtered out).
+    The expansion, the scope-keyed diffing and the contract-rename handling all
+    live in btlab/macro/positioning.py, because the engine needs exactly the
+    same reading of the same rows — a strategy scoring a positioning regime and
+    a page drawing one must not be two implementations that can disagree.
 
-    Series identity is the SCOPE, not the market name. A renamed contract is one
-    continuous series — NYMEX "CRUDE OIL, LIGHT SWEET" ends 2022-02-01 and
-    "WTI-PHYSICAL" begins 2022-02-08 — which is exactly how config/macro.yaml's
-    cot_contracts declares it (one scope, several historical names). Diffing per
-    market name instead would drop the change across the rename week.
-
-    `step_days` is kept so the display can flag a delta that spans more than one
-    week: holiday weeks legitimately shift a report by a day (6- and 8-day steps
-    are normal), but a genuinely missing report would otherwise show up as an
-    ordinary weekly change that is really two weeks of activity.
+    What is specific to the dashboard is only WHICH rows: this passes the FULL
+    store, before any page filter. Diffing a filtered view would invent a wrong
+    number for the first row of every window, its true predecessor having just
+    been filtered out.
     """
     df = macro_df()
-    cot = df[df["source"] == "cftc_cot"].copy()
+    cot = df[df["source"] == "cftc_cot"]
     if cot.empty:
-        return pd.DataFrame(columns=[*df.columns, *COT_FIELDS,
-                                     *(f"d_{f}" for f in COT_FIELDS), "step_days"])
-
-    payloads = [_payload(v) for v in cot["payload"]]
-    for name in COT_FIELDS:
-        cot[name] = pd.to_numeric([p.get(name) for p in payloads], errors="coerce")
-
-    cot = cot.sort_values(["scope", "event_time"])
-    by_scope = cot.groupby("scope", sort=False)
-    for name in COT_FIELDS:
-        cot[f"d_{name}"] = by_scope[name].diff()
-    cot["step_days"] = by_scope["event_time"].diff().dt.days
-    return cot
+        return positioning.empty_frame(df.columns)
+    return positioning.with_deltas(cot)
 
 
 def get_record(run_id: str) -> dict | None:

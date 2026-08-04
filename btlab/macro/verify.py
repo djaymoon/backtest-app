@@ -4,7 +4,7 @@
     python -m btlab.macro.verify --tsv data/macro/raw/mt5_calendar_export.tsv
 
 Run this after every import, and ALWAYS after changing broker_timezone. It
-answers six questions:
+answers seven questions:
 
   1. Are the timestamps right?      known-release anchor test
   2. How deep is the history?       per-year coverage
@@ -12,6 +12,7 @@ answers six questions:
   4. Does the data look sane?       scopes, impact spread, fill rates
   5. Is each series continuous?     previous[N] vs actual[N-1] chain integrity
   6. Is the COT parse still valid?  reported vs derived nonreportable leg
+  7. Is the COT schedule right?     report/release weekdays, derived releases
 
 Check 1 is the one that matters. Everything downstream — every macro-aware
 backtest — is built on the assumption that a release instant is recorded
@@ -26,11 +27,11 @@ needs the raw TSV still to be sitting there, which after a few months it is not.
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import pandas as pd
 
+from btlab.macro.positioning import parse_payload as _payload
 from btlab.paths import MACRO_RAW_DIR, MACRO_STORE
 
 # US releases whose New York wall-clock time is fixed by statute/convention.
@@ -304,12 +305,77 @@ def check_cot_parse(df: pd.DataFrame) -> int:
     return derived + missing
 
 
-def _payload(value) -> dict:
-    try:
-        loaded = json.loads(value) if isinstance(value, str) else value
-    except (TypeError, ValueError):
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
+def check_cot_schedule(df: pd.DataFrame) -> int:
+    """COT report dates and release dates must fall on the weekdays they claim.
+
+    The release instant is not in the CFTC's data — it is derived from the
+    report's as-of date — so this is the only place the derivation can be
+    audited against the store it produced. Three things are checked:
+
+      report weekday    Tuesday, or Monday when a holiday falls in the reporting
+                        week. Anything else means the date column is misread,
+                        which would shift EVERY release in the series.
+      DERIVED release   must be a Friday. That is the rule's own guarantee, so a
+                        derived release on any other weekday means the
+                        derivation is broken. `report + 3 days` used to be the
+                        rule, which silently put every Monday-dated report's
+                        release on a THURSDAY — a day of look-ahead, on 42 rows,
+                        only in holiday weeks.
+      DECLARED release  may be any weekday, and mostly is not a Friday. A
+                        declared release is by definition one the CFTC did not
+                        publish on schedule — the 2018-19 and 2025 shutdown
+                        backlogs came out on Mondays, Tuesdays and Wednesdays as
+                        the agency worked through the queue. Holding these to
+                        the Friday rule would flag the correction as the error.
+
+    The split is the point: the rule is checkable because it is a rule, and
+    config is trusted because it is sourced. Returns the number of real
+    failures.
+    """
+    _h("7. COT RELEASE SCHEDULE  (report/release weekdays, derived vs declared)")
+
+    cot = df[df.kind == "cot"]
+    if cot.empty:
+        print("  no COT rows in the store")
+        return 0
+
+    payloads = [_payload(v) for v in cot.payload]
+    is_declared = pd.Series([p.get("release_derived") is False for p in payloads],
+                            index=cot.index)
+    unknown = sum("release_derived" not in p for p in payloads)
+
+    ny_weekday = cot.release_ts_utc.dt.tz_convert("America/New_York").dt.weekday
+    print(f"  report weekdays          : {dict(cot.event_ts_utc.dt.day_name().value_counts())}")
+    print("  release weekdays, derived: "
+          f"{dict(cot[~is_declared].release_ts_utc.dt.day_name().value_counts())}")
+    print("  release weekdays, config : "
+          f"{dict(cot[is_declared].release_ts_utc.dt.day_name().value_counts())}")
+
+    bad_report = int((~cot.event_ts_utc.dt.weekday.isin([0, 1])).sum())
+    bad_release = int((~is_declared & ny_weekday.ne(4)).sum())
+    if bad_report:
+        print(f"\n  !! {bad_report} report(s) dated neither Monday nor Tuesday — "
+              "the as-of date column is being misread.")
+    if bad_release:
+        print(f"\n  !! {bad_release} DERIVED release(s) not on a Friday. The rule "
+              "is 'the Friday of the following week'; a Thursday means it is "
+              "computing `report + 3 days` and assuming every report is dated "
+              "Tuesday.")
+
+    declared = int(is_declared.sum())
+    print(f"\n  releases DECLARED from config (cot_release_overrides): {declared:,}")
+    print(f"  releases DERIVED from the next-Friday rule           : "
+          f"{len(cot) - declared - unknown:,}")
+    if unknown:
+        print(f"  rows predating the flag entirely                     : {unknown:,}"
+              "   <-- re-import to backfill")
+    if not declared:
+        print("\n  No declared releases. If this store spans a US government")
+        print("  shutdown (2018-19, 2025), the backlogged reports are stamped")
+        print("  weeks before they were actually published — see")
+        print("  cot_release_overrides in config/macro.yaml.")
+
+    return bad_report + bad_release + unknown
 
 
 def main(argv=None) -> int:
@@ -335,10 +401,12 @@ def main(argv=None) -> int:
     check_sanity(df)
     check_chain(df)
     cot_problems = check_cot_parse(df)
+    cot_problems += check_cot_schedule(df)
     print()
-    # The anchor and the COT parse are the two that make the store untrustworthy
-    # rather than merely incomplete, so they set the exit code. Chain breaks are
-    # reported but do not fail: some are legitimately the source's own gaps.
+    # The anchor and the COT checks are the ones that make the store
+    # untrustworthy rather than merely incomplete, so they set the exit code.
+    # Chain breaks are reported but do not fail: some are legitimately the
+    # source's own gaps.
     return 0 if (pct > 90 and cot_problems == 0) else 1
 
 
