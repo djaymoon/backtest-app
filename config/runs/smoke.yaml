@@ -1,10 +1,23 @@
 # Smoke batch: proves the pipeline end-to-end (engine self-test strategy on
 # real training data). Not a trading idea.
+#
+# Both gold stores are here on purpose. XAUUSDm is the Exness D1 reconciliation
+# reference; XAUUSD is the Dukascopy mid the research actually uses, and it had
+# no run config at all until now — its sample runs were produced ad hoc, which
+# quietly broke the rule that makes `results/` safe to gitignore ("reproducible
+# from a run config + the data stores").
+#
+# `sl_distance` is in PRICE units, so it is instrument-scaled. 40.0 is $40 on
+# gold; the EURUSD equivalent lives in smoke_eurusd.yaml and is 0.0040.
+#
+# Expect these to go BUST. ma_cross sizes at a fixed 1.0 lot = 100 oz against a
+# 10,000 account, roughly 20x leverage, and there is no margin model. The run
+# row records `bankrupt` and the dashboard marks it.
 mode: train
 starting_equity: 10000
 runs:
   - strategy: ma_cross
-    pairs: [XAUUSDm]
+    pairs: [XAUUSDm, XAUUSD]
     param_sets:
       - {fast: 10, slow: 30, sl_distance: 40.0}
       - {fast: 5,  slow: 20, sl_distance: 40.0}

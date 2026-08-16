@@ -3,19 +3,47 @@
 # All dates are broker (Exness server) time. start is inclusive, end is EXCLUSIVE.
 # null start = from the beginning of available data; null end = to the latest.
 #
+# THREE SECTORS, three purposes. The code names are historical; the purpose is
+# what matters when deciding which one to run:
+#
+#   train       "TRAINING"       initial strategy development. Fit freely here.
+#   validation  "PERFORMANCE"    improve and build on a strategy that survived
+#                                training. NOTE: this is a SECOND FITTING STAGE,
+#                                not an out-of-sample test — after your first
+#                                look it is contaminated like any training data.
+#                                Never read its numbers as evidence that the
+#                                strategy generalizes.
+#   holdout     "FINALIZATION"   the one-shot go/no-go before forward testing.
+#                                The only genuinely out-of-sample block, and it
+#                                stays that way for exactly one look.
+#
+# The sectors are CONTIGUOUS and CHRONOLOGICAL, deliberately. An interleaved
+# training sector (e.g. 2014-16 plus 2022-24, validating on the middle) was
+# considered and rejected on 2026-08-09: two disjoint windows cannot be handed
+# to the engine as one series — `costs.rollovers_between()` derives swap from
+# wall-clock timestamps, so a position held across the seam is charged years of
+# swap, and swap is ~97% of total cost on a multi-week hold. Splicing is the
+# same sin invariant 8 forbids for resampled bars. Finalization must also be the
+# LATEST data, because that is the only direction deployment actually degrades.
+#
 # Rules the loader enforces:
 #   - train mode physically truncates: validation/holdout rows never enter memory
 #   - holdout mode refuses to load unless the caller passes an explicit override
 #   - splits must not overlap
+#
+# The one sanctioned backward read is `warmup=` (see btlab/data/loader.py): it
+# loads history BEFORE a sector's start to prime indicators and macro state, and
+# the engine refuses to trade on those bars. Causally legitimate — in real time
+# you would have had that history — and recorded on every run row.
 #
 # Edit these dates deliberately. Moving the validation boundary after you have
 # already looked at validation results is peeking.
 splits:
   train:
     start: null
-    end: 2023-01-01
+    end: 2022-01-01
   validation:
-    start: 2023-01-01
+    start: 2022-01-01
     end: 2025-01-01
   holdout:
     start: 2025-01-01

@@ -1,0 +1,21 @@
+# EURUSD smoke batch: proves the pair runs end-to-end (engine self-test strategy
+# on real training data). NOT a trading idea.
+#
+# `sl_distance` is in PRICE units and therefore instrument-scaled: 0.0040 is 40
+# pips here, where 40.0 is $40 on gold. The first version of this file used 0.1
+# because that was ma_cross's declared minimum — a gold-scaled bound — which on
+# a 1.05 quote is a 1000-pip stop price never reaches, so no run ever recorded a
+# single `sl` exit. The bound has since been widened; see that params.yaml.
+#
+# Expect this batch to go BUST. ma_cross sizes at a fixed 1.0 lot = 100,000 EUR
+# against a 10,000 account, roughly 10x leverage, and there is no margin model.
+# The run row records `bankrupt` and the dashboard marks it, which is the point:
+# a blown-up run must not read as a valid result.
+mode: train
+starting_equity: 10000
+runs:
+  - strategy: ma_cross
+    pairs: [EURUSD]
+    param_sets:
+      - {fast: 10, slow: 30, sl_distance: 0.0040}
+      - {fast: 5,  slow: 20, sl_distance: 0.0040}

@@ -50,7 +50,7 @@ SMALL, LARGE = 1_000, 8_000  # 8x apart: a quadratic shows up as ~8x per-bar cos
 MAX_PER_BAR_GROWTH = 3.0
 
 COSTS = CostModel(
-    pair="TEST", contract_size=100.0, spread_mode="flat", flat_spread=0.3,
+    pair="TEST", contract_size=100.0, point=0.001, spread_mode="flat", flat_spread=0.3,
     sessions=(), default_spread=0.3, commission_per_lot=7.0,
     swap_long_per_lot_per_day=-5.0, swap_short_per_lot_per_day=-2.0, slippage=0.05,
 )

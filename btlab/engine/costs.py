@@ -22,6 +22,7 @@ from functools import lru_cache
 import pandas as pd
 import yaml
 
+from btlab.instruments import point_size
 from btlab.paths import COSTS_FILE
 
 
@@ -33,15 +34,17 @@ class SessionSpread:
     spread: float
 
 
-# MT5 quote increment: `spread` columns across the store are integer POINTS, and
-# gold quotes to three decimals. Matches btlab/data/dukascopy.py's `_POINT`.
-POINT = 0.001
-
-
 @dataclass(frozen=True)
 class CostModel:
     pair: str
     contract_size: float
+    # MT5 quote increment: the store's `spread` column is integer POINTS, and
+    # this is what one point is worth. An explicit field rather than a lookup
+    # inside the dataclass, so tests can construct a synthetic instrument; the
+    # fail-loud path lives in `get_cost_model`, which resolves it via
+    # `btlab.instruments.point_size` and raises for an unknown pair. It must
+    # match the `spread_point` stamped in the store's .meta.json.
+    point: float
     spread_mode: str  # "flat" | "session" | "measured"
     flat_spread: float
     sessions: tuple[SessionSpread, ...]
@@ -89,12 +92,17 @@ class CostModel:
         A bar with no recorded spread (0 points — 26.8% of the Exness D1 store,
         all pre-2017) falls back to `spread_fallback` rather than trading free.
         `spread_floor` guards against a suspiciously tight quote.
+
+        `self.point` converts the stored integer points back to price units, and
+        is per instrument: 0.001 for gold's 3-decimal quote, 0.00001 for a
+        5-decimal FX pair. It was a module constant of 0.001 until EURUSD
+        arrived — see btlab/instruments.py.
         """
         if self.spread_mode != "measured":
             return self.spread_at(ts)
         if bar_spread_points is None or float(bar_spread_points) <= 0:
             return self.spread_fallback
-        return max(float(bar_spread_points) * POINT * self.spread_scale, self.spread_floor)
+        return max(float(bar_spread_points) * self.point * self.spread_scale, self.spread_floor)
 
     def rollovers_between(self, entry_time, exit_time) -> float:
         """Weighted count of swap rollovers charged between two timestamps.
@@ -192,6 +200,10 @@ def get_cost_model(pair: str) -> CostModel:
     return CostModel(
         pair=pair,
         contract_size=float(c["contract_size"]),
+        # Raises for an instrument with no declared quote convention. This is
+        # the fail-loud point: a defaulted value silently misprices every
+        # measured spread by a power of ten and nothing else would notice.
+        point=point_size(pair),
         spread_mode=mode,
         flat_spread=float(spread_cfg.get("flat", 0.0)),
         sessions=sessions,

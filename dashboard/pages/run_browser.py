@@ -67,6 +67,16 @@ def run_browser_page() -> None:
                 dd = r["max_drawdown_pct"]
                 dd_cell = theme.signed_span(-dd, "pct") if _num(dd) else "—"
 
+                # A run whose equity went through zero kept trading an account
+                # that no longer existed, so its PF and drawdown describe a state
+                # that could not occur. Mark it here rather than letting it sort
+                # alongside valid runs on the strength of a plausible number.
+                if r.get("bankrupt"):
+                    id_cell += ' <span class="pt-flag neg" title="Equity reached zero — ' \
+                               'the run continued on a blown account, so its metrics ' \
+                               'are not comparable">BUST</span>'
+                    dd_cell = f'<span class="neg">{dd_cell}</span>' if _num(dd) else dd_cell
+
                 cells = [
                     f"<td>{id_cell}</td>",
                     f"<td>{theme.esc(r['strategy'])} v{theme.esc(r['strategy_version'])}</td>",

@@ -1,6 +1,6 @@
 # Backtest Lab — Project Context
 
-**Last updated: 2026-08-05**
+**Last updated: 2026-08-09**
 
 The living record of this project: what was decided, what exists, and what is
 next. Copy this whole file into the Claude chat project to re-sync it.
@@ -14,6 +14,8 @@ Change history lives in `context/logbook/`.
 
 A local, headless backtesting lab for MT5/Exness strategies. Forex-focused,
 starting with gold (XAUUSDm) and intended to extend to GBPJPY and GBPUSD.
+**EURUSD landed first, on 2026-08-07** — it is the second fully-costed
+instrument, and the one that turned "the pair" into "a pair" in the code.
 Roughly 5–6 nuanced (SMC/ICT-style) strategies planned, tested across
 timeframes. Everything in-house and free: no paid data, no MT5 dependency for
 results.
@@ -355,7 +357,7 @@ DATA + SIGNALS ─┬─> ALPHA FORECASTS ─┬─> PORTFOLIO    ─> IMPLEMENT
 | **Portfolio construction** | `btlab/engine/broker.py` | **not built**. One position, one pair, fixed size. No sizing optimizer, no allocation |
 | **Implementation + trading** | `btlab/engine/costs.py`, `broker.py` | **the most developed stage** — session-aware spreads, commission, swap, always-adverse slippage, worst-case fills |
 | **Performance analysis** | `btlab/engine/metrics.py`, `results/`, `dashboard/` | **partial** — PF, win rate, RR, drawdown, `pf_strip_best3`. No information ratio, no significance testing |
-| **The feedback loop** | `config/splits.yaml`, `docs/kill_criteria.md` | **partial** — split discipline enforced in code; kill criteria still an empty doc |
+| **The feedback loop** | `config/splits.yaml`, `docs/kill_criteria.md` | **partial** — split discipline enforced in code, and the three splits now carry their PURPOSES (training / performance / finalization) plus a `warmup` escape for their cold left edges; kill criteria still an empty doc |
 
 **Practical consequence:** this is currently a **single-asset signal-testing lab
 on a strong implementation model**, not yet a multifactor portfolio machine. The
@@ -364,11 +366,11 @@ construction — in that order.
 
 ---
 
-## Part 5 — Current repository state (verified 2026-08-01)
+## Part 5 — Current repository state (verified 2026-08-07)
 
 | Layer | Path | Status |
 |---|---|---|
-| Data | `btlab/data/` | ✅ two providers (MT5 `importer.py`, Dukascopy `dukascopy.py`) → canonical parquet, `resample.py` for M1→higher TFs, validation/quarantine, split-aware `loader.py` (the only data API) |
+| Data | `btlab/data/` | ✅ two providers (MT5 `importer.py`, Dukascopy `dukascopy.py`) → canonical parquet, `resample.py` for M1→higher TFs, validation/quarantine, split-aware `loader.py` (the only data API), `btlab/instruments.py` for per-instrument quote conventions |
 | Macro | `btlab/macro/` | ✅ importer + 2 providers + canonical store + split-aware loader + `positioning.py` (shared read side) + `verify.py` (7 checks) |
 | Engine | `btlab/engine/` | ✅ event loop, multi-TF feed, macro feed, broker (fills/SL/TP/MAE/MFE), cash cost model, metrics, registry |
 | Results | `btlab/results/` | ✅ `runs.sqlite` (full metadata incl. `macro_spec`) + per-run trades/equity parquet; `runner.py` is the only writer |
@@ -376,12 +378,21 @@ construction — in that order.
 | Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
 | Concepts | `btlab/concepts/` | 🚫 blocked — waiting on `docs/definitions.md` |
 
-**Tests:** ✅ **367 passed** (`python -m pytest tests -q`). Was 127 five
+**Tests:** ✅ **429 passed** (`python -m pytest tests -q`). Was 127 eight
 syncs ago; `test_resample.py` and `test_dukascopy.py` took it to 165, the macro
 COT/perf/dashboard work to 183, the measured-spread cost model and its
-follow-ups to 336, and the COT causality audit the last 30
+follow-ups to 336, the COT causality audit 30 more
 (`test_macro_cot_release.py`, `test_macro_positioning.py`, plus the payload-leak
-regressions). Dashboard tests use
+regressions), the EURUSD integration 22 more (`test_instruments.py`,
+plus per-instrument point and feed-exclusion coverage in `test_dukascopy.py`
+and `test_costs.py`), the data-layer hardening 20 more — the density
+guard, the exclusion-by-density rule, point derivation, and the two tests that
+exist purely to prove a guard silent on all real data can still fire — and the
+split-sector/warmup work the last 20, most of them asserting the one property
+the warmup feature rests on: that history loaded before a boundary is visible
+and never tradable, including when a run config narrows the window with
+`start=`.
+Dashboard tests use
 `nicegui.testing.User`, which actually executes `dashboard/app.py` per test —
 real render/exception coverage, not an HTTP-200 check.
 
@@ -399,6 +410,59 @@ real render/exception coverage, not an HTTP-200 check.
 
   Split populations: **H1 train 52,960 / validation 11,828**; D1 train 2,786 /
   validation 622. Store is 177 MB.
+- **Candles — `EURUSD` (Dukascopy, mid):** ✅ imported 2026-08-07 from paired
+  bid+ask M1 exports. 2014-01-14 → 2026-07-17, all eight timeframes:
+
+  | TF | bars | | TF | bars |
+  |---|---|---|---|---|
+  | M1 | 4,651,945 | | H1 | 77,824 |
+  | M5 | 933,688 | | H4 | 20,115 |
+  | M15 | 311,278 | | D1 | 3,904 |
+  | M30 | 155,645 | | W1 | 651 |
+
+  Split populations: **H1 train 55,905 / validation 12,330**; D1 train 2,803 /
+  validation 619. Measured spread median 3 points, mean 3.99, max 331.
+
+  **Two declared `FEED_EXCLUSIONS` windows**, both in the validation split, both
+  defects in Dukascopy's own archive rather than in the download:
+  - `2024-10-09 23:00 → 2024-10-11` (1,492 M1 rows) — 213 minutes with
+    open/close outside [low, high]. Zero-volume rate 8× baseline; 155 of the
+    export's 156 ask<bid minutes fall here; a fresh re-download is
+    byte-identical, so re-pulling does not help.
+  - `2024-12-01 22:00 → 2024-12-07` (124 M1 rows) — a whole trading week where
+    the feed published only a frozen last price. 7,195 of 7,200 minutes were
+    flat-OHLC + zero-volume and `drop_closure_bars` removed them correctly; the
+    five survivors would each have become a D1 candle built from one minute. It
+    starts at the **Sunday 22:00 reopen**, which costs 119 genuinely live
+    minutes on purpose: the W1 bin is Sunday-anchored, so a Monday start left
+    one weekly bar built from that Sunday evening alone — 119 source minutes
+    against a store median of 7,183 (gold's thinnest week is 5,279, so it was
+    not a holiday shape). Two hours presented as a week is the same defect as
+    one minute presented as a day. Gold is unaffected over the same window, so
+    it is EURUSD-specific.
+
+  A declared window is cut *before* validation and its count and reason go into
+  the import summary and every `.meta.json` — a gap nobody declared is
+  indistinguishable from missing history. Undeclared broken OHLC still
+  quarantines the whole export; that guarantee is deliberately not weakened.
+
+  **Exclusions drop derived bins by DENSITY, not by intersection** (2026-08-08).
+  A window is applied to M1, so which bins it damages depends on the resample
+  grid, which is not fixed forever. Measured on the October window at four daily
+  anchors, it always leaves one degenerate bin *and* one healthy one — so
+  "drop every bin the window touches" would delete a 95.8%-dense daily bar and a
+  79.1%-dense weekly bar on the current grid, and at W1 a future five-minute
+  exclusion would take out a whole week. Density is anchor-independent by
+  construction. A bin thinned by a declared window is dropped silently; anything
+  thin for another reason goes through the normal warn/abort path.
+- **Data quality:** `docs/data_quality.md`, regenerated by
+  `python tools/data_quality_audit.py`. Every thin bar in every store,
+  classified against a **computed** US holiday calendar (the floating ones —
+  MLK, Presidents', Memorial, Labor, Thanksgiving, Good Friday — are rules, not
+  a date list, which a first pass got wrong). Of ~196,000 derived bars, **3
+  survive classification**, two of them at the same instant in *both*
+  instruments: independent markets do not go quiet together, so those are
+  provider collection gaps. `2015-07-01 00:00` is the UTC leap second.
 - **Candles — `XAUUSDm` (Exness, bid):** D1 only, 3,848 bars. **Keep it.** The
   original plan was to drop it, but it is the only independent price feed in the
   repo and it is what validated the Dukascopy import (see below). 172 KB, not
@@ -421,17 +485,74 @@ real render/exception coverage, not an HTTP-200 check.
     declares via `macro_kinds` exactly as it declares scopes. CFTC FX contracts
     are USD-quoted, so scope `GBP` + kind `cot` *is* GBPUSD positioning.
     `DXY`/`SPX`/`NDX` are separate scopes, not folded into `USD`.
-- **Runs:** 2 sample `ma_cross` smoke runs in `results/`.
-- **Splits:** train < 2023-01-01 · validation 2023→2025 · holdout ≥ 2025-01-01
-  (holdout requires `--allow-holdout`).
+- **Runs:** 6 sample `ma_cross` smoke runs (XAUUSDm, XAUUSD, EURUSD — two each),
+  all reproducible from `config/runs/smoke.yaml` and `smoke_eurusd.yaml`. None is
+  a trading idea; they prove the pipeline. **All six are flagged `bankrupt`** —
+  see the note under Costs. XAUUSD had no run config at all until 2026-08-08,
+  which quietly broke the rule that makes `results/` safe to gitignore.
+- ⚠️ **Every run so far goes bust, and that is a modelling gap, not a bug.**
+  `ma_cross` sizes at a fixed 1.0 lot — 100,000 EUR or 100 oz against a $10,000
+  account, i.e. ~10-20× leverage — and `Broker` has no margin model or equity
+  floor, so a run trades on from an account that reached zero. EURUSD hit
+  −$15,022 and gold −$55,503. `min_equity` and `bankrupt` are now on the run row
+  and surfaced in the dashboard, because a drawdown over 100% is not a large
+  number but a **degenerate** one: the peak it divides by was never real. The fix
+  is position sizing plus a margin model — the portfolio-construction stage,
+  deliberately not built. This must be settled before `docs/kill_criteria.md`
+  can carry a meaningful max-drawdown threshold.
+- **Splits:** three sectors, contiguous and chronological, named for purpose —
+  **training** (`train`, < 2022-01-01, fit freely) · **performance**
+  (`validation`, 2022→2025, improve and build on a strategy: a SECOND FITTING
+  STAGE, contaminated after the first look, never evidence of generalization) ·
+  **finalization** (`holdout`, ≥ 2025-01-01, one look then forward-test;
+  requires `--allow-holdout`).
+  Redrawn 2026-08-09 from the old 2023/2025 boundaries — legitimate only because
+  all 6 recorded runs were `mode=train`, so no out-of-sample result had been
+  seen. **That is now a one-way door**: the first validation run closes it.
+  An interleaved training sector (2014–16 plus 2022–24, validating on 2017–21)
+  was designed and rejected — a five-year seam cannot be spliced, because
+  `rollovers_between()` derives swap from wall-clock timestamps and charges a
+  position spanning it five years of swap. Full reasoning in the 2026-08-09
+  logbook entry and in `config/splits.yaml` itself.
+- **Warmup:** `warmup: 90D` on a run config loads history from BEFORE the
+  sector's left edge to prime indicators and macro state; `Feed.start_index`
+  keeps those bars visible but untradeable. Backward-only and therefore causally
+  legitimate, recorded on the run row, anchored to the EFFECTIVE start
+  (`split_start(mode, start)`). Opt-in per run — a strategy still cannot
+  *declare* the history it needs the way it declares `timeframes`.
 - **Costs:** essentially real now.
-  - *Spread* — XAUUSD uses `mode: measured`: each fill charged the spread its own
-    bar recorded, × `scale: 0.56` calibrating Dukascopy's quotes to Exness's
-    (from 2,817 overlapping days against Exness's own `<SPREAD>`). XAUUSDm stays
-    on session bands as a reconciliation reference.
-  - *Swap* — from the Exness XAUUSDm spec: **−$48.25/lot/rollover long, $0.00
-    short** (−482.5 points × 0.001 × 100 oz). Rollovers are weighted by weekday
+  - *Spread* — XAUUSD and EURUSD both use `mode: measured`: each fill charged
+    the spread its own bar recorded, × a `scale` calibrating the provider's
+    quotes to Exness's, measured against Exness's own `<SPREAD>` column.
+    **XAUUSD 0.56** (2,817 overlapping days) · **EURUSD 2.667** (2,850 days).
+    Note the directions differ: Exness's gold is *tighter* than Dukascopy's,
+    its mini EURUSD is ~2.7× *wider*. That is the argument for measuring per
+    pair rather than assuming one number. EURUSD's scale is the less precisely
+    pinned of the two — both series quantise to a few integer points, so the
+    00:00-minute cross-check gives 2.00 against 2.667, where gold's two
+    estimates agreed to 1%. XAUUSDm stays on session bands as a reconciliation
+    reference.
+  - *Swap* — from the Exness spec, quoted **in points** and converted by
+    `points × point_size × contract_size`: XAUUSD/XAUUSDm **−$48.25/lot/rollover
+    long, $0.00 short** (−482.5 × 0.001 × 100 oz); EURUSD **−$5.90 long, $0.00
+    short** (−5.9 × 0.00001 × 100,000 EUR). Rollovers are weighted by weekday
     (Wed ×3, Sat/Sun ×0, summing to 7 per week), not counted as calendar days.
+    Shorts earn nothing on either instrument.
+  - *Point size* — the store's `spread` column is integer points, and one point
+    is **per instrument**, declared in **`config/instruments.yaml`** (moved out
+    of code 2026-08-08, so adding NQ/SPY is a config line): 0.001 for gold's
+    3-decimal quote, 0.00001 for a 5-decimal FX pair. It was a hardcoded `0.001`
+    in both `dukascopy.py` and `costs.py` until 2026-08-07 — correct for the only
+    instrument the lab had, and on EURUSD it rounded the measured spread to zero
+    on **99.78% of bars** with nothing raising anywhere: import succeeds, parquet
+    validates, backtests run, `measured` mode silently degrades to a flat
+    constant. So: `point_size()` raises for an undeclared instrument, the
+    importer independently **derives** the point from the export's own decimal
+    text and **raises on mismatch**, and the point that wrote a store is stamped
+    into its `.meta.json` as `spread_point`. Derivation is a cross-check, never a
+    fallback — a sample can quote coarsely and lie. The observed **tick** is
+    reported when it differs from the point (NQ ticks 0.25 on a 2-decimal quote)
+    but never enforced; that divergence is a property of the instrument.
   - **Swap dominates**: on a 28-day-average-hold strategy it is **97% of all
     costs and 61× the spread**. Worth remembering before optimising cost
     modelling anywhere else.
@@ -504,8 +625,23 @@ real render/exception coverage, not an HTTP-200 check.
 - ⚖️ Known accepted limitation: spread is one crossing charged at the **entry**
   bar's spread, so a trade entered calm and stopped out in a news spike pays the
   calm spread. Splitting entry/exit is more honest but rewrites every result.
-- 📅 Splits were set when only D1 existed. Worth revisiting whether 2014→2023
-  train / 2023→2025 validation is still right now that intraday data exists.
+- 📅 **Splits — decided 2026-08-08, to be implemented next session.** Moving to
+  a SPLICED train set: train `[2014-01-01, 2017-01-01) ∪ [2022-01-01, 2025-01-01)`,
+  validation `[2017-01-01, 2022-01-01)`, holdout `[2025-01-01, …)`. Verified to
+  partition cleanly — every bar covered exactly once, no gaps, no overlap — at
+  47.6% / 40.0% / 12.3%, with the two train blocks balanced (EURUSD D1 927 and
+  931). Implementation is **one run per contiguous block, trades pooled**: the
+  engine never meets a seam. A spliced frame would hold an open position across
+  a five-year gap (charging ~1,826 days of swap) and blend indicators across the
+  discontinuity — both silent. Methodological cost to hold in mind: the training
+  set sits *after* the evaluation window, so knowledge of 2022-24 is a leak no
+  code can guard, and the holdout becomes the only genuinely clean read.
+- 📉 **Per-instrument parameter bounds are missing.** `ma_cross`'s `sl_distance`
+  is in price units with one global bound; `min: 0.1` was a sane gold floor and
+  a 1000-pip EURUSD stop. Widened to `0.0001` on 2026-08-08 so EURUSD is
+  testable — which is a **guard traded away, not a fix**: spanning every
+  instrument's scale it now admits a 1-pip gold stop and catches nothing. Needs
+  per-instrument bounds in the registry before a real multi-asset strategy.
 - ⛔ Deliberately deferred (v2): parameter optimization, live trading, and the
   three missing Multifactor Machine stages.
 
@@ -545,14 +681,24 @@ real render/exception coverage, not an HTTP-200 check.
 3. **Worst-case fills** — next candle's open; SL before TP.
 4. **Known-answer self-test** — `tests/test_selftest_ma_cross.py` asserts
    hand-calculated numbers. If an engine change breaks it, *the engine is wrong*.
-5. **Costs never default to zero** — a pair missing from `config/costs.yaml` refuses to run.
+5. **Costs never default to zero** — a pair missing from `config/costs.yaml`
+   refuses to run, and one missing from `btlab/instruments.py` refuses too: a
+   defaulted point size misprices every measured spread by a power of ten and
+   nothing else would notice.
 6. **Reproducibility** — every run row answers "which settings produced this?"
 7. **One timezone bridge** — `btlab/macro/loader.py`, nowhere else. (Dukascopy
    stamps genuine UTC, which *coincides* with broker time, so that provider
    converts nothing — but it verifies the coincidence on every import.)
-8. **Derived candles never invent data** — resampling may only aggregate: no
-   forward-fill, no partial final bar, and a grid anchored to a fixed epoch so a
-   longer re-import cannot renumber existing bars.
+8. **Derived candles never invent data, AND are dense enough to be what they
+   claim** — resampling may only aggregate: no forward-fill, no partial final
+   bar, and a grid anchored to a fixed epoch so a longer re-import cannot
+   renumber existing bars. The second half was added 2026-08-08: a daily bar
+   built from 5 of 1,440 source minutes invents nothing and is still
+   indistinguishable from a real one, which is the property forward-filling was
+   banned for. `resample.DENSITY_THRESHOLDS` measures every bar against the
+   median of its own **slot in the week** and warns, or aborts below anything
+   legitimate ever observed (`--allow-thin-bars` overrides). Thresholds and the
+   computed slot medians are stamped into every `.meta.json`.
 9. **Price side is recorded, never assumed** — one-sided candles are refused
    unless explicitly overridden, and `price_side` is stamped in every meta.
 
@@ -566,7 +712,15 @@ lookback, scoring, and how a strategy consumes it are all open). The 2026-08-05
 session was the readiness work for it: the COT data is now causal, and
 `btlab/macro/positioning.py` is the accessor a regime layer would build on.
 
-One question that phase has to answer: `with_deltas` diffs against the previous
+**Decide before the second strategy exists, not after:** price-unit strategy
+parameters need per-instrument bounds. `ma_cross`'s `params.yaml` declares
+`sl_distance` with `min: 0.1`, which is a sane gold floor and a 1000-pip stop on
+EURUSD, so the EURUSD smoke batch tests the crossover exit rather than the stop.
+`ma_cross` itself is off limits (invariant 4) and this is not a bug in it — it
+is the first concrete sign that a single global bound cannot serve two
+instruments once a real multi-asset strategy exists.
+
+One question the COT phase has to answer: `with_deltas` diffs against the previous
 row *in the frame it is given*. The dashboard passes the whole store, so every
 delta is real; a backtest passes a frame already truncated at the split
 boundary, so its first rows' deltas are NaN even though those weeks were

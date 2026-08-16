@@ -67,6 +67,28 @@ def run_detail_page(run_id: str = "") -> None:
         ret = stats.get("return_pct")
         dd_sub = f"RETURN {theme.signed(ret, 'pct') if _ok(ret) else fmt(ret, 'pct')}"
 
+        # A drawdown over 100% is not a big number, it is a degenerate one: the
+        # peak it divides by was never real because equity had already gone
+        # through zero. Say so where the number is, not in a footnote.
+        if stats.get("bankrupt"):
+            min_eq = stats.get("min_equity")
+            dd_sub = f"ACCOUNT BUST · LOW {theme.signed(min_eq) if _ok(min_eq) else '—'}"
+            pf_sub = "NOT MEANINGFUL — TRADED PAST ZERO"
+
+        if stats.get("bankrupt"):
+            min_eq = stats.get("min_equity")
+            ui.html(
+                '<div class="pt-banner"><b>ACCOUNT WENT BUST</b> — equity reached '
+                f"{theme.esc(theme.signed(min_eq) if _ok(min_eq) else '—')} against a "
+                f"{theme.esc(fmt(meta.get('starting_equity'), 'money'))} start, and the run "
+                "carried on trading. There is no margin model or equity floor yet "
+                "(position sizing is the portfolio-construction stage, not built), so "
+                "every figure below is arithmetically correct but describes a state that "
+                "could not exist. Drawdown above 100% divides by a peak the account never "
+                "really held. Do not compare this run with a solvent one."
+                "</div>"
+            )
+
         theme.hero(
             [
                 ("NET PNL", theme.esc(hero_net[0]), hero_net[1], trades_sub),
@@ -120,6 +142,12 @@ def run_detail_page(run_id: str = "") -> None:
                             "timeframes": meta["timeframes"],
                             "split_mode": meta["mode"],
                             "data_range": [meta["data_start"], meta["data_end"]],
+                            # data_range is the TRADABLE window and excludes
+                            # warmup bars; this says how much history was loaded
+                            # before it. Two runs identical but for warmup are
+                            # different runs — a cold one is blind over its
+                            # opening bars.
+                            "warmup": meta.get("warmup"),
                             "params": meta["params"],
                             "costs": meta["costs"],
                             "data_hashes": meta["data_hashes"],

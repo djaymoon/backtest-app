@@ -65,3 +65,41 @@ class TestClosedCandleGuarantee:
     def test_missing_entry_tf_rejected(self):
         with pytest.raises(ValueError):
             Feed({"H1": frame(["2024-01-02 09:00"])}, entry_tf="M15")
+
+
+class TestTradableFrom:
+    """The engine-side half of warmup (see btlab/data/loader.py). Bars before
+    the boundary must be VISIBLE — indicators need them — but never stepped on.
+    """
+
+    def days(self):
+        return frame(pd.date_range("2024-01-01", periods=10, freq="D"))
+
+    def test_default_trades_from_the_first_bar(self):
+        feed = Feed({"D1": self.days()}, entry_tf="D1")
+        assert feed.start_index == 0
+        assert feed.tradable_from is None
+
+    def test_start_index_lands_on_the_boundary_bar(self):
+        feed = Feed({"D1": self.days()}, entry_tf="D1", tradable_from="2024-01-04")
+        # side="left": a bar opening exactly ON the boundary is tradable, which
+        # matches the inclusive `start` used everywhere else.
+        assert feed.start_index == 3
+        assert feed.entry_bar(feed.start_index)["time"] == pd.Timestamp("2024-01-04")
+
+    def test_boundary_between_bars_takes_the_next_one(self):
+        feed = Feed({"D1": self.days()}, entry_tf="D1", tradable_from="2024-01-04 12:00")
+        assert feed.entry_bar(feed.start_index)["time"] == pd.Timestamp("2024-01-05")
+
+    def test_warmup_bars_stay_visible(self):
+        feed = Feed({"D1": self.days()}, entry_tf="D1", tradable_from="2024-01-04")
+        # at the first tradable step the strategy still sees all four bars —
+        # that is the entire point of loading them.
+        visible = feed.visible("D1", feed.start_index)
+        assert len(visible) == 4
+        assert visible["time"].iloc[0] == pd.Timestamp("2024-01-01")
+
+    def test_boundary_past_the_last_bar_raises(self):
+        # A silently empty run reads exactly like "the strategy never fired".
+        with pytest.raises(ValueError, match="no bar is tradable"):
+            Feed({"D1": self.days()}, entry_tf="D1", tradable_from="2025-01-01")

@@ -70,6 +70,36 @@ def test_requested_range_may_not_widen_the_split(sandbox) -> None:
         load_macro("train", end="2024-01-01")
 
 
+def test_warmup_extends_backward_on_release_time(sandbox) -> None:
+    """Macro warmup mirrors the candle loader's, and for the same reason: at a
+    split's opening bars `ctx.macro(n=1)` otherwise returns nothing and
+    positioning deltas are NaN, so a macro-aware strategy is blind over a
+    stretch it is still being scored on.
+
+    It must extend the RELEASE-time filter. The COT row below is dated well
+    inside train but published after the boundary, so an event-time warmup
+    would drag in a report that was already visible in validation anyway —
+    while missing the genuinely-prior release the strategy needs.
+    """
+    make_macro_store(sandbox, [
+        # published 40 days before the validation boundary — what warmup is for
+        _cot("GOLD", datetime(2022, 11, 15, tzinfo=UTC), datetime(2022, 11, 22, 20, 30, tzinfo=UTC)),
+        # published a year earlier: outside a 90-day warmup, must stay out
+        _cot("GOLD", datetime(2021, 11, 15, tzinfo=UTC), datetime(2021, 11, 22, 20, 30, tzinfo=UTC)),
+    ])
+
+    assert len(load_macro("validation")) == 0
+    warm = load_macro("validation", warmup="90D")
+    assert len(warm) == 1
+    assert warm["release_time"].iloc[0] == datetime(2022, 11, 22, 20, 30)
+
+
+def test_warmup_does_not_bypass_the_bounds_check(sandbox) -> None:
+    make_macro_store(sandbox, [_cal("CPI m/m", datetime(2022, 6, 1, 13, 30, tzinfo=UTC))])
+    with pytest.raises(SplitBoundsError):
+        load_macro("validation", start="2022-01-01", warmup="90D")
+
+
 def test_display_mode_spans_everything(sandbox) -> None:
     """display is the dashboard's mode — full range, never used by a backtest."""
     make_macro_store(sandbox, [

@@ -1,0 +1,32 @@
+# Warmup demonstration, and the reproducible verification for it.
+#
+# Two runs over the SAME tradable window (2016-01-01 onward, inside train).
+# The first starts cold: ma_cross returns None until it has `slow + 1` bars, so
+# a 200-period MA costs it eight months of the window it is being scored on. The
+# second loads 400 days of history from BEFORE the window to prime the same MA;
+# the engine steps over those bars, so the strategy is live from the first
+# tradable candle without a single trade opening before 2016-01-01.
+#
+# On XAUUSD the cost of starting cold is larger than the dead zone itself: the
+# 20/200 cross of 2016-02-08 falls inside it, and the next one is not until
+# 2017-04-06 — fourteen months of the window with no position, from a blindness
+# the equity curve gives no sign of.
+#
+# Compare the two runs' first entry_time in the dashboard. Both must be
+# >= 2016-01-01; the warmed one should be much earlier than the cold one.
+#
+# `start` is used rather than a bare split so the run stays entirely inside
+# train — verifying the plumbing must not cost a look at the performance sector.
+mode: train
+starting_equity: 10000
+runs:
+  - strategy: ma_cross
+    pairs: [XAUUSD]
+    start: 2016-01-01
+    params: {fast: 20, slow: 200, sl_distance: 40.0}
+
+  - strategy: ma_cross
+    pairs: [XAUUSD]
+    start: 2016-01-01
+    warmup: 400D
+    params: {fast: 20, slow: 200, sl_distance: 40.0}

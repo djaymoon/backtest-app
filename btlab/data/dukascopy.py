@@ -38,6 +38,15 @@ delete real data.
 not an MT5 integer tick count. It goes to `real_volume` as a float; `tick_volume`
 stays 0 because we do not have tick counts. Casting it to int64 like the MT5
 importer does would silently zero the entire column.
+
+**The point size is per instrument, never assumed.** The measured bid/ask gap is
+stored as integer points, so the divisor is what that column MEANS. It used to
+be a module constant of 0.001 — gold's — which was correct for the only pair
+this importer had ever seen. EURUSD quotes five decimals and its median gap is
+0.00003: divided by 0.001 that rounds to zero on 99.78% of bars, and the import
+still succeeds, still validates, still backtests, with every trade silently
+free. It now comes from `btlab.instruments.point_size`, which raises for an
+unknown instrument.
 """
 
 import hashlib
@@ -45,13 +54,22 @@ import json
 import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
 
 from btlab.paths import RAW_DIR, STORE_DIR, QUARANTINE_DIR
+from btlab.instruments import observed_tick_size, point_size
 from btlab.data.importer import store_path, _sha256
-from btlab.data.resample import resample_candles, DERIVABLE
+from btlab.timeframes import bar_duration
+from btlab.data.resample import (
+    DENSITY_THRESHOLDS,
+    DERIVABLE,
+    bar_density,
+    resample_candles,
+    source_minute_counts,
+)
 from btlab.data.validation import validate_candles
 
 # XAUUSD_1 Min_Ask_2014.01.14_2026.07.17.csv
@@ -60,9 +78,6 @@ FILENAME_RE = re.compile(
     r"(?P<start>[\d.]+)_(?P<end>[\d.]+)\.csv$",
     re.IGNORECASE,
 )
-
-# quote increment, used to express the observed bid/ask gap in MT5-style points
-_POINT = 0.001
 
 CANONICAL_COLUMNS = ["time", "open", "high", "low", "close",
                      "tick_volume", "real_volume", "spread"]
@@ -75,6 +90,126 @@ _OHLC = ["open", "high", "low", "close"]
 _GAP_LIST_TIMEFRAMES = ("H4", "D1", "W1")
 
 
+# Verified defects in the provider's own archive, as (start, end, reason) with
+# end EXCLUSIVE. Cut from the mid series before validation.
+#
+# Deliberately a named window per instrument rather than a general "drop rows
+# that fail validation" rule. Broken OHLC is a HARD error that quarantines the
+# file, and that guarantee is worth keeping: a generic drop would turn every
+# future import's corruption into silent data loss, which is the failure class
+# this repo aborts on everywhere else. Excluding a specific window says "we
+# looked at this one, here is what it was" — the same bargain as
+# `cot_release_overrides` in config/macro.yaml.
+#
+# Adding an entry here is a claim you must be able to defend. State the evidence.
+FEED_EXCLUSIONS: dict[str, list[tuple[str, str, str]]] = {
+    "EURUSD": [
+        (
+            "2024-10-09 23:00",
+            "2024-10-11 00:00",
+            "Dukascopy archive defect: 213 minutes have open/close outside "
+            "[low, high] (one has high < low). Three signals agree the whole "
+            "window is stale-tick junk rather than scattered noise — zero-volume "
+            "minutes run 1.91% inside against a 0.24% baseline (8x); 155 of the "
+            "export's 156 ask<bid minutes fall in it, leaving 1 outside; and a "
+            "fresh re-download of the span is byte-identical (max OHLC diff 0.0 "
+            "over 2,870 common minutes), so the corruption is upstream and "
+            "re-pulling does not help. Drops 1,492 of 4,653,561 M1 rows (0.032%), "
+            "inside the validation split. Evidence in data/reference/.",
+        ),
+        (
+            "2024-12-01 22:00",
+            "2024-12-07",
+            "Dukascopy archive outage: the feed published nothing but a frozen "
+            "last price for an entire trading week. 7,195 of the 7,200 minutes "
+            "are flat-OHLC AND zero-volume (10 distinct prices in five days) and "
+            "drop_closure_bars already removes them correctly — the reason to "
+            "exclude is the RESIDUE. Five stray live minutes survive (one per "
+            "day, e.g. Tue 19:30, Wed 04:01), and at D1 each becomes a daily "
+            "candle built from a single minute: a bar a strategy cannot "
+            "distinguish from a real day's trading, which is what invariant 8 "
+            "exists to prevent. Starts at the Sunday 22:00 REOPEN, not Monday "
+            "00:00, and that costs 119 genuinely live minutes deliberately: the "
+            "W1 bin is Sunday-anchored, so ending the window at Monday left one "
+            "weekly bar built from that Sunday evening alone — 119 source "
+            "minutes against a store median of 7,183 and a 5th percentile of "
+            "7,084 (gold's thinnest week is 5,279, so this is not a holiday "
+            "shape). Two hours presented as a week is the same defect as one "
+            "minute presented as a day, one timeframe up. With the reopen "
+            "included the bin has no source minutes and correctly yields NO bar. "
+            "Gold is unaffected over the same window (1,380 minutes/day), so "
+            "this is EURUSD-specific, not a provider-wide outage.",
+        ),
+    ],
+}
+
+
+def apply_feed_exclusions(m1: pd.DataFrame, pair: str) -> tuple[pd.DataFrame, list[dict]]:
+    """Cut any declared bad windows for `pair` out of an M1 frame.
+
+    Returns (frame, applied) where `applied` records what was removed, so the
+    import report and the stored meta can both name the hole. A gap nobody
+    declared is indistinguishable from missing history.
+    """
+    applied: list[dict] = []
+    for start, end, reason in FEED_EXCLUSIONS.get(pair, []):
+        mask = (m1["time"] >= pd.Timestamp(start)) & (m1["time"] < pd.Timestamp(end))
+        n = int(mask.sum())
+        applied.append({"start": start, "end": end, "reason": reason, "rows_dropped": n})
+        if n:
+            m1 = m1[~mask].reset_index(drop=True)
+    return m1, applied
+
+
+def drop_bins_thinned_by_exclusions(
+    frame: pd.DataFrame, ratio: pd.Series, timeframe: str, pair: str
+) -> tuple[pd.DataFrame, list[str]]:
+    """Remove derived bars a declared exclusion window left too thin to be real.
+
+    An exclusion is applied to M1, so which BINS it damages depends on the
+    resample grid — and that grid is not fixed forever. Measured on the real
+    October window, under four different daily anchors:
+
+        anchor   bin A    bin B
+          +0h    95.8%     0.0%
+          +5h    74.9%    20.9%
+         +12h    45.7%    50.2%
+         +17h    24.8%    71.2%
+
+    At every anchor the window leaves one healthy bin and one degenerate one.
+    So the criterion is DENSITY, not intersection: dropping every bin the window
+    touches would delete a 95.8%-dense daily bar and a 79.1%-dense weekly bar on
+    the current grid — real data, for nothing — and at W1 a future five-minute
+    exclusion would destroy an entire week.
+
+    Density is anchor-independent by construction. It removes exactly the
+    degenerate bin at each anchor above and keeps every healthy one.
+
+    These are dropped SILENTLY rather than warned about: the window is declared,
+    with its evidence, so the thinness is already accounted for. Anything thin
+    for a reason nobody declared still goes through the normal warn/abort path.
+    """
+    warn_below, _ = DENSITY_THRESHOLDS.get(timeframe, (None, None))
+    if warn_below is None or not FEED_EXCLUSIONS.get(pair):
+        return frame, []
+
+    dur = bar_duration(timeframe)
+    windows = [(pd.Timestamp(s), pd.Timestamp(e)) for s, e, _ in FEED_EXCLUSIONS[pair]]
+    times = frame["time"]
+    touched = pd.Series(False, index=frame.index)
+    for s, e in windows:
+        touched |= (times < e) & (times + dur > s)
+
+    thin = pd.Series(ratio.reindex(times).values < warn_below, index=frame.index).fillna(False)
+    drop = touched & thin
+    notes = [
+        f"{timeframe}: dropped bar {t} — a declared exclusion left it at "
+        f"{ratio.get(t, float('nan')):.1%} of its slot median"
+        for t in times[drop]
+    ]
+    return frame[~drop].reset_index(drop=True), notes
+
+
 @dataclass
 class DukascopyReport:
     source: dict[str, str]  # side -> filename
@@ -85,6 +220,10 @@ class DukascopyReport:
     m1_rows_stored: int = 0
     closure_bars_dropped: int = 0
     unpaired_minutes_dropped: int = 0
+    exclusions_applied: list[dict] = field(default_factory=list)
+    point_derived: dict[str, float] = field(default_factory=dict)  # side -> derived point
+    density: dict[str, dict] = field(default_factory=dict)  # tf -> thresholds + slot medians
+    exclusion_bars_dropped: dict[str, int] = field(default_factory=dict)  # tf -> bars
     start: str | None = None
     end: str | None = None
     sha256: dict[str, str] = field(default_factory=dict)
@@ -103,6 +242,18 @@ class DukascopyReport:
         if self.closure_bars_dropped:
             lines.append(f"  dropped {self.closure_bars_dropped:,} closure bars "
                          f"(flat OHLC + zero volume)")
+        for ex in self.exclusions_applied:
+            lines.append(f"  EXCLUDED {ex['start']} -> {ex['end']} "
+                         f"({ex['rows_dropped']:,} M1 rows): {ex['reason']}")
+        if any(self.exclusion_bars_dropped.values()):
+            per_tf = ", ".join(f"{tf} {n}" for tf, n in self.exclusion_bars_dropped.items() if n)
+            lines.append(f"  exclusions also removed derived bars left too thin: {per_tf}")
+        if self.density:
+            worst = ", ".join(
+                f"{tf} min {d['min_ratio']:.0%} ({d['bars_below_warn']} thin)"
+                for tf, d in self.density.items() if d.get("min_ratio") is not None
+            )
+            lines.append(f"  bar density vs slot median: {worst}")
         if self.m1_gaps:
             g = self.m1_gaps
             lines.append(f"  M1 gaps: {g['total']:,} total — {g['daily_break_55_to_70min']:,} "
@@ -166,6 +317,31 @@ def read_dukascopy_csv(path) -> pd.DataFrame:
     return out.sort_values("time").reset_index(drop=True)
 
 
+def derive_point_from_export(path, sample_rows: int = 250_000) -> tuple[float, float | None]:
+    """Read the quote convention off the export itself: (point, observed_tick).
+
+    Streams the `Close` column as TEXT — parsed floats cannot tell you how many
+    decimals were written, and binary rounding invents digits that were never
+    in the file. Decimals are counted over the WHOLE file (cheap, and exact:
+    a single finer-quoted row anywhere changes the answer). The tick GCD is
+    computed on a bounded sample because it is warn-only.
+
+    Used to check `config/instruments.yaml`, never to replace it — see
+    btlab.instruments.derive_point_size.
+    """
+    decimals = 0
+    sample: list[str] = []
+    for chunk in pd.read_csv(path, usecols=lambda c: c.strip() == "Close",
+                             dtype=str, chunksize=500_000):
+        col = chunk.iloc[:, 0].dropna()
+        d = col.str.split(".").str[1].fillna("").str.len().max()
+        decimals = max(decimals, int(d or 0))
+        if len(sample) < sample_rows:
+            sample.extend(col.head(sample_rows - len(sample)).tolist())
+    point = float(Decimal(1).scaleb(-decimals))
+    return point, observed_tick_size(sample)
+
+
 def drop_closure_bars(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     """Remove flat-OHLC AND zero-volume minutes — carried-forward dead ticks.
 
@@ -177,7 +353,7 @@ def drop_closure_bars(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     return df[~dead].reset_index(drop=True), int(dead.sum())
 
 
-def to_mid(bid: pd.DataFrame, ask: pd.DataFrame) -> tuple[pd.DataFrame, int, dict]:
+def to_mid(bid: pd.DataFrame, ask: pd.DataFrame, point: float) -> tuple[pd.DataFrame, int, dict]:
     """Combine bid and ask M1 frames into a mid series on their common minutes.
 
     Mid OHLC is the per-field average of the two sides. That is an approximation
@@ -188,6 +364,11 @@ def to_mid(bid: pd.DataFrame, ask: pd.DataFrame) -> tuple[pd.DataFrame, int, dic
     The bid/ask gap is preserved in `spread` as MT5-style integer points, which
     is a MEASURED spread series and strictly better information than the
     session-averaged placeholders in config/costs.yaml.
+
+    `point` is the instrument's quote increment and is REQUIRED — it is the unit
+    the `spread` column is denominated in, and `engine/costs.py` multiplies by
+    the same number to get back to cash. See btlab/instruments.py for why it is
+    not defaulted.
 
     Returns (mid, n_unpaired_minutes_dropped, spread_stats).
     """
@@ -204,7 +385,7 @@ def to_mid(bid: pd.DataFrame, ask: pd.DataFrame) -> tuple[pd.DataFrame, int, dic
     mid["real_volume"] = (b["real_volume"] + a["real_volume"]) / 2.0
 
     gap = (a["close"] - b["close"]).clip(lower=0.0)
-    mid["spread"] = (gap / _POINT).round().astype("int64")
+    mid["spread"] = (gap / point).round().astype("int64")
     mid["tick_volume"] = mid["tick_volume"].astype("int64")
 
     stats = {
@@ -342,11 +523,17 @@ def import_dukascopy(
     pair: str | None = None,
     timeframes=("M1",) + DERIVABLE,
     allow_single_sided: bool = False,
+    allow_thin_bars: bool = False,
 ) -> DukascopyReport:
     """Import Dukascopy M1 export(s) and materialize every requested timeframe.
 
     Pass BOTH bid_path and ask_path for a mid series (the supported path). A
     single side requires allow_single_sided=True and is recorded as such.
+
+    `allow_thin_bars` accepts derived bars built from almost no source data —
+    see DENSITY_THRESHOLDS. An escape hatch on purpose: a hard abort with no
+    flag gets worked around by lowering the threshold, which is strictly worse
+    than an explicit, recorded override.
     """
     paths = {"bid": bid_path, "ask": ask_path}
     paths = {side: _resolve(p) for side, p in paths.items() if p is not None}
@@ -362,6 +549,10 @@ def import_dukascopy(
     if len(set(pairs_seen.values())) > 1:
         raise ValueError(f"bid and ask are different instruments: {pairs_seen}")
     pair = pair or next(iter(pairs_seen.values()))
+    # Resolved up front, and deliberately allowed to raise before anything is
+    # read: an unknown instrument means we do not know what its `spread` column
+    # would mean, and a store written with the wrong point is silently wrong.
+    point = point_size(pair)
 
     price_side = "mid" if len(paths) == 2 else next(iter(paths))
     report = DukascopyReport(
@@ -381,6 +572,31 @@ def import_dukascopy(
         _write_quarantine_report(report)
         return report
 
+    # Check the declared quote convention against the export's own decimals
+    # BEFORE reading 275 MB of prices. A mismatch means either the declaration
+    # is a typo or this file is not the instrument it claims to be; both make
+    # every stored spread wrong by a power of ten, and neither would raise
+    # anywhere downstream.
+    for side, p in paths.items():
+        derived, tick = derive_point_from_export(p)
+        report.point_derived[side] = derived
+        if derived != point:
+            report.errors.append(
+                f"{p.name} quotes to a point of {derived:g}, but config/instruments.yaml "
+                f"declares {point:g} for {pair}. One of them is wrong, and the store's "
+                "`spread` column is denominated in this unit — a tenfold error here "
+                "misprices every measured fill and nothing downstream would notice."
+            )
+        if tick is not None and tick != derived:
+            report.warnings.append(
+                f"{p.name}: observed tick {tick:g} differs from the point {derived:g}. "
+                "Expected for a futures-style instrument (NQ ticks 0.25 but quotes 2 "
+                "decimals); investigate if this is meant to be spot FX or a metal."
+            )
+    if report.errors:
+        _write_quarantine_report(report)
+        return report
+
     try:
         frames = {side: read_dukascopy_csv(p) for side, p in paths.items()}
     except Exception as exc:
@@ -397,7 +613,7 @@ def import_dukascopy(
         cleaned[side] = f
 
     if price_side == "mid":
-        m1, unpaired, spread_stats = to_mid(cleaned["bid"], cleaned["ask"])
+        m1, unpaired, spread_stats = to_mid(cleaned["bid"], cleaned["ask"], point)
         report.unpaired_minutes_dropped = unpaired
         report.spread_points = spread_stats
         if spread_stats["negative_minutes"]:
@@ -411,6 +627,12 @@ def import_dukascopy(
             f"ONE-SIDED ({price_side}) prices: SL/TP triggers carry a systematic "
             "~half-spread bias in the strategy's favour. Not mid data."
         )
+
+    # Declared provider defects come out BEFORE validation — they are known-bad
+    # windows, and leaving them in would quarantine the whole export over a
+    # documented hole. See FEED_EXCLUSIONS for why this is a named window and
+    # not a general rule.
+    m1, report.exclusions_applied = apply_feed_exclusions(m1, pair)
 
     # M1 gap warnings are summarized rather than listed: validate_candles emits one
     # per gap, and this export has ~4,300 legitimate ones (daily maintenance break,
@@ -427,11 +649,80 @@ def import_dukascopy(
         return report
 
     written: list[Path] = []
+
+    def _abandon() -> DukascopyReport:
+        """All-or-nothing: never leave a half-built store behind.
+
+        Timeframes are written as they are derived, so a failure at D1 has
+        already put M1 on disk. Removing the files is not enough — an empty
+        `store/{PAIR}/` directory reads as "this pair exists, it is just empty",
+        which is the ambiguity the quarantine is supposed to remove.
+        """
+        parents = set()
+        for path in written:
+            path.unlink(missing_ok=True)
+            path.with_suffix(".meta.json").unlink(missing_ok=True)
+            parents.add(path.parent)
+        for d in parents:
+            if d.exists() and not any(d.iterdir()):
+                d.rmdir()
+        _write_quarantine_report(report)
+        return report
+
     for tf in timeframes:
         if tf == "M1":
             frame, dropped = m1, 0
         else:
             frame, dropped = resample_candles(m1, tf)
+
+        # --- density: invariant 8's second half ---------------------------
+        # Every bar is measured against its own slot-in-week. Bins a DECLARED
+        # exclusion thinned are removed silently (already accounted for); what
+        # is left thin for any other reason warns, or aborts if it is below
+        # anything legitimate ever observed for this timeframe.
+        if tf in DENSITY_THRESHOLDS:
+            counts = source_minute_counts(m1, tf)
+            ratio, medians = bar_density(counts, tf)
+            frame, ex_notes = drop_bins_thinned_by_exclusions(frame, ratio, tf, pair)
+            report.exclusion_bars_dropped[tf] = len(ex_notes)
+            report.warnings += ex_notes
+
+            warn_below, abort_below = DENSITY_THRESHOLDS[tf]
+            r = ratio.reindex(frame["time"]).dropna()
+            thin = r[r < warn_below]
+            report.density[tf] = {
+                "warn_below": warn_below,
+                "abort_below": abort_below,
+                "slot_medians": medians,
+                "bars_below_warn": int(len(thin)),
+                "min_ratio": float(r.min()) if len(r) else None,
+            }
+            if len(thin):
+                shown = ", ".join(f"{t:%Y-%m-%d %H:%M}={v:.1%}" for t, v in thin.head(8).items())
+                report.warnings.append(
+                    f"{tf}: {len(thin)} bars below {warn_below:.0%} of their slot median "
+                    f"(expected on holidays) — {shown}"
+                    + (f", +{len(thin) - 8} more" if len(thin) > 8 else "")
+                )
+            if abort_below is not None:
+                degenerate = r[r < abort_below]
+                if len(degenerate) and not allow_thin_bars:
+                    listed = ", ".join(f"{t:%Y-%m-%d %H:%M}={v:.1%}" for t, v in degenerate.head(6).items())
+                    report.errors.append(
+                        f"{tf}: {len(degenerate)} bars built from almost no source data "
+                        f"(below {abort_below:.1%} of their slot median): {listed}. Nothing "
+                        f"legitimate observed at {tf} goes this low — the thinnest real bar "
+                        "in either store is a Christmas session. A bar like this is "
+                        "indistinguishable from a real one to a strategy. Declare a "
+                        "FEED_EXCLUSIONS window if it is a known provider defect, or pass "
+                        "--allow-thin-bars to accept it deliberately."
+                    )
+                    return _abandon()
+                elif len(degenerate):
+                    report.warnings.append(
+                        f"{tf}: {len(degenerate)} degenerate bars ACCEPTED via --allow-thin-bars"
+                    )
+
         tf_errors, tf_warnings = validate_candles(frame, tf)
         if tf not in _GAP_LIST_TIMEFRAMES:
             # Below H4 the daily maintenance break makes every session a "non-weekend
@@ -440,11 +731,7 @@ def import_dukascopy(
             tf_warnings = [w for w in tf_warnings if "non-weekend gap" not in w]
         if tf_errors:
             report.errors += [f"{tf}: {e}" for e in tf_errors]
-            for path in written:  # all-or-nothing: never leave a half-built store
-                path.unlink(missing_ok=True)
-                path.with_suffix(".meta.json").unlink(missing_ok=True)
-            _write_quarantine_report(report)
-            return report
+            return _abandon()
         report.warnings += [f"{tf}: {w}" for w in tf_warnings]
 
         dest = store_path(pair, tf)
@@ -469,6 +756,11 @@ def import_dukascopy(
         "provider": "dukascopy",
         "clock": "UTC (verified by session-boundary check; store broker time is Etc/UTC)",
         "volume_units": "dukascopy native float in real_volume; tick_volume is 0 (not available)",
+        # Stamped so the stored `spread` column is self-describing. Reading it
+        # back correctly must not depend on a lookup table that could later be
+        # edited — the number that WROTE this file is recorded in it.
+        "spread_point": point,
+        "spread_units": f"integer points of {point} price units (measured bid/ask gap)",
         "imported_at": datetime.now().isoformat(),
     }
     for tf in report.timeframes:
@@ -517,6 +809,11 @@ def main(argv=None) -> int:
         action="store_true",
         help="accept a bid-only or ask-only import, with its SL/TP trigger bias",
     )
+    ap.add_argument(
+        "--allow-thin-bars",
+        action="store_true",
+        help="accept derived bars built from almost no source minutes (see DENSITY_THRESHOLDS)",
+    )
     args = ap.parse_args(argv)
 
     found = discover()
@@ -533,6 +830,7 @@ def main(argv=None) -> int:
             ask_path=sides.get("ask"),
             pair=pair,
             allow_single_sided=args.allow_single_sided,
+            allow_thin_bars=args.allow_thin_bars,
         )
         print(report.summary())
         if report.status != "imported":

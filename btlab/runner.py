@@ -6,6 +6,7 @@ Config format (yaml):
 
     mode: train                  # train | validation | holdout
     starting_equity: 10000
+    warmup: 90D                  # optional batch-wide default; a run may override
     runs:
       - strategy: ma_cross
         pairs: [XAUUSDm]
@@ -16,6 +17,13 @@ Config format (yaml):
         timeframes: [D1]                 # optional override of the strategy default
         start: null                      # optional, must lie INSIDE the split
         end: null
+        warmup: 90D                      # optional: load this much history from
+                                         # BEFORE the split/start edge to prime
+                                         # indicators and macro state. Those bars
+                                         # are visible but never traded. Size it
+                                         # for the SLOWEST timeframe the strategy
+                                         # loads — 200 H1 bars is ~9 trading days,
+                                         # but 200 D1 bars is ~10 months.
 
 Every (strategy, pair, param_set) combination becomes one recorded run. The
 dashboard is never involved.
@@ -34,7 +42,7 @@ import sys
 
 import yaml
 
-from btlab.data.loader import load_candles
+from btlab.data.loader import load_candles, split_start
 from btlab.data.importer import store_path
 from btlab.engine.costs import get_cost_model
 from btlab.engine.engine import run_backtest
@@ -53,7 +61,7 @@ def _data_hash(pair: str, tf: str) -> str:
     return ""
 
 
-def _build_macro(cls, feed, *, mode, start, end, allow_holdout):
+def _build_macro(cls, feed, *, mode, start, end, warmup, allow_holdout):
     """Load the macro universe a strategy declared, or (None, None) if it
     declared none. Returns (MacroFeed, spec) where spec is recorded on the run."""
     if not getattr(cls, "uses_macro", False):
@@ -66,6 +74,7 @@ def _build_macro(cls, feed, *, mode, start, end, allow_holdout):
         impacts=list(cls.macro_impacts) or None,
         start=start,
         end=end,
+        warmup=warmup,
         allow_holdout=allow_holdout,
     )
     if events.empty:
@@ -90,6 +99,7 @@ def _build_macro(cls, feed, *, mode, start, end, allow_holdout):
         "scopes": list(cls.macro_scopes),
         "impacts": list(cls.macro_impacts),
         "kinds": list(cls.macro_kinds),
+        "warmup": str(warmup) if warmup is not None else None,
         "rows": len(events),
         "sources": sorted(events["source"].unique().tolist()),
         "store_sha256": macro_store_hash(),
@@ -106,6 +116,7 @@ def run_one(
     timeframes: list[str] | None = None,
     start=None,
     end=None,
+    warmup=None,
     starting_equity: float = 10_000.0,
     allow_holdout: bool = False,
 ) -> str:
@@ -117,13 +128,20 @@ def run_one(
     tfs = timeframes or cls.timeframes
     entry_tf = tfs[0]
     frames = {
-        tf: load_candles(pair, tf, mode=mode, start=start, end=end, allow_holdout=allow_holdout)
+        tf: load_candles(
+            pair, tf, mode=mode, start=start, end=end, warmup=warmup, allow_holdout=allow_holdout
+        )
         for tf in tfs
     }
-    feed = Feed(frames, entry_tf=entry_tf)
+    # The boundary is computed from the SAME (mode, start) the loader used, not
+    # from the split alone: a run narrowed with `start=` inside its split must
+    # begin trading at that start, not at the split edge — otherwise
+    # tradable_from lands before the frame's first bar, searchsorted returns 0,
+    # and the warmup bars silently become tradable.
+    feed = Feed(frames, entry_tf=entry_tf, tradable_from=split_start(mode, start))
     costs = get_cost_model(pair)
     macro_feed, macro_spec = _build_macro(
-        cls, feed, mode=mode, start=start, end=end, allow_holdout=allow_holdout
+        cls, feed, mode=mode, start=start, end=end, warmup=warmup, allow_holdout=allow_holdout
     )
 
     result = run_backtest(
@@ -143,6 +161,7 @@ def run_one(
         starting_equity=starting_equity,
         result=result,
         macro_spec=macro_spec,
+        warmup=warmup,
     )
 
 
@@ -168,6 +187,7 @@ def run_batch(config: dict, allow_holdout: bool = False) -> list[str]:
                     timeframes=spec.get("timeframes"),
                     start=spec.get("start"),
                     end=spec.get("end"),
+                    warmup=spec.get("warmup", config.get("warmup")),
                     starting_equity=starting_equity,
                     allow_holdout=allow_holdout,
                 )

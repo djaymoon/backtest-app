@@ -7,10 +7,15 @@
 #    Fabricated commission/swap does more damage than an approximate spread,
 #    because swap silently compounds on every position held overnight.
 #
-#    XAUUSD's spread is no longer a placeholder — it is measured per bar; see
-#    that entry below. XAUUSDm's session bands still are.
+#    XAUUSD's and EURUSD's spreads are no longer placeholders — both are
+#    measured per bar; see those entries below. XAUUSDm's session bands still
+#    are. EURUSD's swap and contract size are read off the Exness spec; only its
+#    commission (a deliberate zero) and slippage remain assumptions.
 #
 # Units: spreads/slippage are in PRICE units (e.g. 0.20 = 20 cents on gold).
+# THIS IS PER INSTRUMENT: gold prices to 3 decimals and EURUSD to 5, so 0.00008
+# on EURUSD and 0.20 on gold are both "a typical spread". Do not copy a number
+# between blocks without rescaling it.
 # Sessions are broker-time hour windows; anything not covered uses `default`
 # (rollover spread widening is why default should be the worst number).
 #
@@ -50,6 +55,75 @@ pairs:
       saturday: 0
       sunday: 0
     slippage: 0.10                # modelling assumption, not a spec value
+
+  # Dukascopy-sourced EURUSD (data/store/EURUSD/, M1 + derived TFs).
+  #
+  # NOTE THE UNITS. Everything here is in PRICE units, and EURUSD prices to five
+  # decimals — so 0.00008 is 0.8 pip, not 8 pips. Gold's numbers on this page are
+  # 3-decimal. The store's integer `spread` column is denominated in each
+  # instrument's own point (btlab/instruments.py: 0.00001 here, 0.001 for gold);
+  # that number used to be hardcoded to gold's value in both the importer and
+  # this module's reader, which rounded EURUSD's spread to zero on 99.78% of
+  # bars while everything still validated and ran.
+  #
+  # `scale` bridges data source to execution venue, exactly as for gold, and was
+  # measured the same way — against Exness's own recorded <SPREAD> column, over
+  # the 2,850 overlapping days carrying a non-zero value (26.5% of the Exness
+  # rows record 0, all before 2023-02-03):
+  #     Exness EURUSDm median  8 points = 0.00008
+  #     Dukascopy      median  3 points = 0.00003  ->  scale 2.667
+  # The reference export is data/reference/EURUSDm_Daily_*.csv (kept out of
+  # data/raw/ so the MT5 importer cannot mistake it for tradeable data).
+  #
+  # This runs OPPOSITE to gold, whose scale is 0.56. Exness's mini EURUSD is
+  # ~2.7x WIDER than Dukascopy's near-institutional feed, where its gold is
+  # tighter. That is precisely why the scale is measured per pair and never
+  # assumed, and why `measured` mode refuses to load without an explicit one.
+  #
+  # Honesty note: this scale is LESS precisely pinned than gold's. Both series
+  # quantise to a handful of integer points (Dukascopy median exactly 3, Exness
+  # exactly 8), so the ratio lands on coarse rationals — cross-checking against
+  # Dukascopy's 00:00 minute alone gives 2.00 rather than 2.667, where gold's
+  # two estimates agreed to 1% (0.556 vs 0.563). Per-day ratio IQR is 1.80-2.67.
+  # 2.667 is the like-for-like all-minutes figure and the more conservative of
+  # the two. Re-derive it if you change account type.
+  EURUSD:
+    contract_size: 100000         # EUR per 1.0 lot
+    spread:
+      mode: measured              # flat | session | measured
+      scale: 2.667                # Dukascopy -> Exness, measured (see above)
+      # Set BELOW the tightest real quote on purpose, so it never binds on this
+      # data. 1-point bars are 7.4% of minutes and charge 0.000027 — genuinely
+      # tight, not implausible. Gold's floor is ~55% of its typical spread, but
+      # that ratio here (0.00004) would override 30% of real measured bars. The
+      # floor is here to catch a future bad export, not to second-guess this one.
+      floor: 0.00002
+      # Bars recording 0 points. Exactly ONE minute in 4.65M, but a missing
+      # fallback would make it a free trade, and `measured` refuses to load
+      # without one.
+      fallback: 0.00008           # Exness median
+    # DELIBERATELY ZERO, not unset — Exness Standard is spread-only, so the cost
+    # is already inside the spread and charging commission on top double-counts
+    # it. Same decision as gold; asserted in tests/test_costs.py to keep it one.
+    commission_per_lot: 0.0       # round-turn, account currency
+    # From the Exness EURUSDm specification. Swap type is IN POINTS:
+    #   long  -5.9 pts x 0.00001 $/pt x 100000 EUR/lot = -5.90 per lot per rollover
+    #   short   0.0 pts                                =   0.00
+    # The conversion is points x point_size x contract_size — the same formula
+    # reproduces gold's figure exactly (-482.5 x 0.001 x 100 = -48.25).
+    # Shorts earn NOTHING. EURUSD shorts have historically carried positively,
+    # but this account declares zero: they do not pay and are not paid.
+    swap_long_per_lot_per_day: -5.90
+    swap_short_per_lot_per_day: 0.0
+    swap_schedule:                # rollovers charged, by weekday. Must sum to 7.
+      monday: 1
+      tuesday: 1
+      wednesday: 3                # triple, covering the weekend's T+2 settlement
+      thursday: 1
+      friday: 1
+      saturday: 0
+      sunday: 0
+    slippage: 0.00005             # modelling assumption, not a spec value
 
   # Dukascopy-sourced gold (data/store/XAUUSD/, M1 + derived TFs).
   #

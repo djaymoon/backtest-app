@@ -9,6 +9,19 @@ params:
     min: 3
     max: 300
   sl_distance:
+    # PRICE units, and therein the problem: 40.0 is a sane gold stop and an
+    # impossible one on a 1.05 EURUSD quote, while 0.0040 is 40 pips on EURUSD
+    # and a rounding error on gold. One global bound cannot serve both.
+    #
+    # min was 0.1 — chosen when gold was the only instrument, where it usefully
+    # rejected a nonsense stop. On EURUSD it is a 1000-pip stop that price never
+    # reaches, so every EURUSD run exited on the crossover and never once hit SL.
+    #
+    # Widened to 0.0001 to make EURUSD testable. Be clear about what that is: a
+    # GUARD TRADED AWAY, not a fix. Spanning every instrument's scale, the bound
+    # now admits a 1-pip stop on gold and catches nothing. The real answer is
+    # per-instrument parameter bounds in the registry, which is recorded as debt
+    # in PROJECT_CONTEXT rather than built here.
     default: 50.0
-    min: 0.1
+    min: 0.0001
     max: 500.0

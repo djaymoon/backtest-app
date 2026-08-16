@@ -12,7 +12,14 @@ import pytest
 import yaml
 
 import btlab.engine.costs as costs_mod
-from btlab.engine.costs import CostModel, POINT, get_cost_model
+from btlab.engine.costs import CostModel, get_cost_model
+from btlab.instruments import point_size
+
+# The store's `spread` column is integer points, and one point is worth a
+# different amount per instrument. These used to be one module-level constant
+# fixed at gold's value — see tests/test_instruments.py for what that cost.
+POINT = point_size("XAUUSD")      # 0.001, 3-decimal quote
+FX_POINT = point_size("EURUSD")   # 0.00001, 5-decimal quote
 
 
 def write_costs(tmp_path, monkeypatch, pair="XAUUSD", **spread_cfg):
@@ -38,9 +45,9 @@ def write_costs(tmp_path, monkeypatch, pair="XAUUSD", **spread_cfg):
     return yield_model
 
 
-def measured_model(scale=0.56, floor=0.10, fallback=0.35):
+def measured_model(scale=0.56, floor=0.10, fallback=0.35, pair="XAUUSD", point=POINT):
     return CostModel(
-        pair="XAUUSD", contract_size=100, spread_mode="measured",
+        pair=pair, contract_size=100, point=point, spread_mode="measured",
         flat_spread=0.0, sessions=(), default_spread=0.0,
         commission_per_lot=0.0, swap_long_per_lot_per_day=0.0,
         swap_short_per_lot_per_day=0.0, slippage=0.0,
@@ -95,7 +102,7 @@ class TestMeasuredMode:
 class TestOtherModesIgnoreBarSpread:
     def test_flat_ignores_a_passed_bar_spread(self):
         m = CostModel(
-            pair="X", contract_size=100, spread_mode="flat", flat_spread=0.30,
+            pair="X", contract_size=100, point=POINT, spread_mode="flat", flat_spread=0.30,
             sessions=(), default_spread=0.0, commission_per_lot=0.0,
             swap_long_per_lot_per_day=0.0, swap_short_per_lot_per_day=0.0, slippage=0.0,
         )
@@ -146,7 +153,7 @@ EXNESS = (1.0, 1.0, 3.0, 1.0, 1.0, 0.0, 0.0)  # Mon..Sun, Wednesday triple
 
 def swap_model(schedule=EXNESS, long=-48.25, short=0.0):
     return CostModel(
-        pair="XAUUSD", contract_size=100, spread_mode="flat", flat_spread=0.0,
+        pair="XAUUSD", contract_size=100, point=POINT, spread_mode="flat", flat_spread=0.0,
         sessions=(), default_spread=0.0, commission_per_lot=0.0,
         swap_long_per_lot_per_day=long, swap_short_per_lot_per_day=short,
         slippage=0.0, swap_schedule=schedule,
@@ -223,7 +230,10 @@ class TestSwapCash:
 
 class TestSwapScheduleConfig:
     def test_schedule_must_sum_to_seven(self, tmp_path, monkeypatch):
-        cfg = {"pairs": {"X": {
+        # A real instrument name: get_cost_model resolves the quote convention
+        # while building the model, so a made-up pair now fails on that first
+        # and would never reach the schedule check this test is about.
+        cfg = {"pairs": {"XAUUSD": {
             "contract_size": 100, "spread": {"mode": "flat", "flat": 0.2},
             "commission_per_lot": 0.0, "swap_long_per_lot_per_day": -48.25,
             "swap_short_per_lot_per_day": 0.0, "slippage": 0.0,
@@ -235,7 +245,7 @@ class TestSwapScheduleConfig:
         monkeypatch.setattr(costs_mod, "COSTS_FILE", path)
         costs_mod._load_config.cache_clear()
         with pytest.raises(ValueError, match="sums to 5"):
-            get_cost_model("X")
+            get_cost_model("XAUUSD")
         costs_mod._load_config.cache_clear()
 
     def test_absent_schedule_defaults_to_calendar_days(self, tmp_path, monkeypatch):
@@ -290,6 +300,62 @@ class TestRealConfig:
         """The Exness store is a reconciliation reference, not a research pair;
         changing its model would perturb the one comparison baseline."""
         assert get_cost_model("XAUUSDm").spread_mode == "session"
+
+    def test_eurusd_swap_matches_the_exness_specification(self):
+        """Spec quotes swap IN POINTS: -5.9 long, 0 short. The conversion to cash
+        is points x point_size x contract_size, which is the same arithmetic that
+        produces gold's -48.25 from -482.5 points."""
+        m = get_cost_model("EURUSD")
+        assert m.swap_long_per_lot_per_day == pytest.approx(-5.9 * FX_POINT * 100_000)
+        assert m.swap_long_per_lot_per_day == pytest.approx(-5.90)
+        assert m.swap_short_per_lot_per_day == 0.0
+        assert m.swap_schedule == EXNESS
+        assert m.contract_size == 100_000
+
+    def test_eurusd_reads_its_spread_through_the_fx_point(self):
+        """THE regression this whole change exists for. EURUSD's median bar
+        records 3 points; at gold's 0.001 that would be charged as 0.008 — a
+        hundredfold overcharge on the read side, on top of a spread column the
+        importer had already flattened to zero on the write side."""
+        m = get_cost_model("EURUSD")
+        assert m.point == 0.00001
+        typical = m.spread_for(TS, 3)
+        assert typical == pytest.approx(3 * FX_POINT * 2.667)
+        # ~0.8 pip, which is what a Standard-account EURUSD quote looks like.
+        assert 0.00005 < typical < 0.00012
+
+    def test_eurusd_floor_is_reachable(self):
+        """The floor never binds on current data BY DESIGN — the tightest real
+        EURUSD bar is 1 point, charging 0.000027 against a 0.00002 floor. A guard
+        only ever verified where it stays silent is the false-confidence pattern
+        this repo keeps getting bitten by, so prove it can fire: a quote tighter
+        than anything yet seen must be lifted, not charged.
+
+        `spread_for` routes <= 0 to `fallback`, so the floor is reached by
+        scaling, which is what a re-calibrated `scale` would do to real data."""
+        m = get_cost_model("EURUSD")
+        tight = CostModel(**{**m.__dict__, "spread_scale": 0.001})
+        assert tight.spread_for(TS, 1) == m.spread_floor
+        assert 1 * FX_POINT * 0.001 < m.spread_floor  # unfloored, it would be 100x cheaper
+
+    def test_eurusd_floor_does_not_override_real_tight_quotes(self):
+        """The floor guards an implausible quote, not a merely tight one. A
+        1-point bar is 7.4% of EURUSD minutes — real data. If the floor bound
+        there it would silently overwrite ~30% of the measured series with a
+        constant, which is the flat model this mode exists to avoid."""
+        m = get_cost_model("EURUSD")
+        assert m.spread_for(TS, 1) > m.spread_floor
+        assert m.spread_for(TS, 1) == pytest.approx(1 * FX_POINT * m.spread_scale)
+
+    def test_eurusd_zero_spread_bar_is_not_free(self):
+        m = get_cost_model("EURUSD")
+        assert m.spread_for(TS, 0) == m.spread_fallback > 0
+
+    def test_gold_and_fx_points_did_not_get_crossed(self):
+        """The two live measured pairs must not share a point. Cheap, but this is
+        exactly the confusion that shipped: one constant serving both."""
+        assert get_cost_model("XAUUSD").point == 0.001
+        assert get_cost_model("EURUSD").point == 0.00001
 
     def test_unknown_pair_still_refuses(self):
         with pytest.raises(KeyError):

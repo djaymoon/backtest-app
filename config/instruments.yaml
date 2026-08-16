@@ -1,0 +1,36 @@
+# Per-instrument quote conventions. A sibling of costs.yaml, and the split
+# between them is deliberate: costs.yaml describes the VENUE (what your broker
+# charges), this file describes the INSTRUMENT (how it is quoted). A EURUSD
+# point is 0.00001 whoever you trade it through.
+#
+# `point` is the quote increment — MT5's `digits`, i.e. 10^-decimals. It is the
+# unit the store's integer `spread` column is denominated in: btlab/data/
+# dukascopy.py divides the measured bid/ask gap by it on the way in, and
+# btlab/engine/costs.py multiplies by it on the way out. The two must agree or
+# every `measured` fill is mispriced.
+#
+# THIS IS NOT OPTIONAL AND NOT DEFAULTED. An instrument with no entry here
+# refuses to import and refuses to load a cost model. It was a hardcoded 0.001
+# (gold's) in two places until EURUSD arrived, whose median gap of 0.00003
+# rounded to ZERO on 99.78% of bars — while the import reported success, the
+# parquet validated, and backtests ran charging nothing to cross the spread.
+# A default is how that happened, so there is no default.
+#
+# The importer independently DERIVES the point from the export's own decimal
+# places and raises if it disagrees with the value below. That catches a typo
+# here; it does not replace the declaration.
+#
+# Adding an instrument is one entry. For futures-style CFDs note that tick size
+# and point are NOT the same: NQ ticks in 0.25 but quotes 2 decimals, so its
+# point is 0.01. The importer reports the observed tick as a warning when it
+# differs from the point, which for such an instrument is expected, not a fault.
+instruments:
+  XAUUSD:
+    point: 0.001        # 3-decimal quote (Dukascopy-sourced store)
+    note: spot gold, Dukascopy mid
+  XAUUSDm:
+    point: 0.001        # Exness mini gold, same convention
+    note: spot gold, Exness bid (reconciliation reference only)
+  EURUSD:
+    point: 0.00001      # 5-decimal quote — 1 point = 1/10 pip
+    note: Dukascopy mid

@@ -33,6 +33,31 @@ def trending_store(sandbox):
     return sandbox
 
 
+@pytest.fixture
+def spanning_store(sandbox):
+    """Same wave, but spanning the train/validation boundary so warmup has
+    something on the other side of it to reach back into."""
+    times = pd.bdate_range("2021-01-01", "2024-12-31")
+    n = len(times)
+    wave = 1800 + 200 * np.sin(np.arange(n) / 25.0)
+    df = pd.DataFrame(
+        {
+            "time": times,
+            "open": wave,
+            "high": wave + 2,
+            "low": wave - 2,
+            "close": wave + 1,
+            "tick_volume": 100,
+            "real_volume": 0,
+            "spread": 0,
+        }
+    )
+    dest = sandbox / "store" / "XAUUSDm"
+    dest.mkdir(parents=True)
+    df.to_parquet(dest / "D1.parquet", index=False)
+    return sandbox
+
+
 SMOKE = {
     "mode": "train",
     "starting_equity": 10_000,
@@ -97,3 +122,75 @@ class TestRunnerEndToEnd:
 
         with pytest.raises(ParamError):
             run_batch(config)
+
+
+class TestWarmup:
+    """End-to-end: warmup must buy indicator history WITHOUT buying trades.
+
+    The loader half is tested in test_loader.py and the Feed half in
+    test_feed.py; this is the property that actually matters, asserted on the
+    recorded artifacts a person would go on to read.
+    """
+
+    CONFIG = {
+        "mode": "validation",
+        "starting_equity": 10_000,
+        "runs": [
+            {
+                "strategy": "ma_cross",
+                "pairs": ["XAUUSDm"],
+                "params": {"fast": 5, "slow": 20, "sl_distance": 100.0},
+            }
+        ],
+    }
+
+    def test_no_trade_opens_before_the_split_boundary(self, spanning_store):
+        config = dict(self.CONFIG, warmup="200D")
+        record = load_run(run_batch(config)[0])
+        assert len(record["trades"]) > 0
+        assert record["trades"]["entry_time"].min() >= pd.Timestamp("2023-01-01")
+
+    def test_no_trade_opens_before_a_start_override(self, spanning_store):
+        # The composition case: warmup anchors to `start`, not the split edge,
+        # so trading begins at the override and not 200 days earlier.
+        config = {
+            **self.CONFIG,
+            "warmup": "200D",
+            "runs": [dict(self.CONFIG["runs"][0], start="2024-01-01")],
+        }
+        record = load_run(run_batch(config)[0])
+        assert len(record["trades"]) > 0
+        assert record["trades"]["entry_time"].min() >= pd.Timestamp("2024-01-01")
+
+    def test_equity_curve_and_data_start_exclude_warmup_bars(self, spanning_store):
+        record = load_run(run_batch(dict(self.CONFIG, warmup="200D"))[0])
+        assert record["equity"]["time"].min() >= pd.Timestamp("2023-01-01")
+        assert pd.Timestamp(record["meta"]["data_start"]) >= pd.Timestamp("2023-01-01")
+
+    def test_warmup_removes_the_cold_start_dead_zone(self, spanning_store):
+        # The reason the feature exists. ma_cross returns None until it has
+        # `slow + 1` bars, so a 200-period MA costs a cold run ~10 months of the
+        # split it is being scored on. Warmed, those bars are spent BEFORE the
+        # boundary and the strategy is live from the first tradable candle.
+        slow = {
+            "mode": "validation",
+            "starting_equity": 10_000,
+            "runs": [
+                {
+                    "strategy": "ma_cross",
+                    "pairs": ["XAUUSDm"],
+                    "params": {"fast": 20, "slow": 200, "sl_distance": 100.0},
+                }
+            ],
+        }
+        cold = load_run(run_batch(slow)[0])
+        warm = load_run(run_batch(dict(slow, warmup="400D"))[0])
+        assert warm["trades"]["entry_time"].min() < cold["trades"]["entry_time"].min()
+        # and the warmed run still respects the boundary
+        assert warm["trades"]["entry_time"].min() >= pd.Timestamp("2023-01-01")
+
+    def test_warmup_is_recorded_on_the_run_row(self, spanning_store):
+        cold = load_run(run_batch(self.CONFIG)[0])
+        warm = load_run(run_batch(dict(self.CONFIG, warmup="200D"))[0])
+        assert cold["meta"]["warmup"] is None
+        assert warm["meta"]["warmup"] == "200D"

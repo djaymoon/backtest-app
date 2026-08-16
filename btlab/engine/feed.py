@@ -5,6 +5,12 @@ that candle's CLOSE time; a candle of ANY timeframe is visible iff its own
 close time is <= the clock. A higher-timeframe candle therefore appears only
 after it has fully closed — never mid-formation. This is an engine invariant
 (tested in tests/test_feed.py), not a strategy responsibility.
+
+`tradable_from` is the second half of the warmup mechanism (see
+btlab/data/loader.py). When a run loads history from before its split's left
+edge, those bars must be VISIBLE — that is the whole point, indicators need them
+— but must never carry a trade. So warmup shows up here as a starting INDEX for
+the event loop, not as a filter on `visible()`.
 """
 
 import numpy as np
@@ -14,8 +20,18 @@ from btlab.timeframes import bar_duration
 
 
 class Feed:
-    def __init__(self, frames: dict[str, pd.DataFrame], entry_tf: str):
-        """frames: canonical candle DataFrames keyed by timeframe."""
+    def __init__(
+        self,
+        frames: dict[str, pd.DataFrame],
+        entry_tf: str,
+        tradable_from: pd.Timestamp | None = None,
+    ):
+        """frames: canonical candle DataFrames keyed by timeframe.
+
+        tradable_from: first entry-candle OPEN time the engine may trade on.
+        Entry candles before it are warmup — fully visible to the strategy,
+        never stepped on. None (the default) means trade from the first candle.
+        """
         if entry_tf not in frames:
             raise ValueError(f"entry timeframe {entry_tf!r} missing from frames {list(frames)}")
         self.entry_tf = entry_tf
@@ -34,6 +50,26 @@ class Feed:
             tf: np.searchsorted(closes, entry_closes, side="right")
             for tf, closes in self._close_times.items()
         }
+
+        # First tradable index. side="left" so a candle opening exactly ON the
+        # boundary is tradable — split starts are inclusive everywhere else.
+        self.tradable_from = pd.Timestamp(tradable_from) if tradable_from is not None else None
+        if self.tradable_from is None:
+            self.start_index = 0
+        else:
+            entry_opens = frames[entry_tf]["time"].to_numpy()
+            self.start_index = int(
+                np.searchsorted(entry_opens, np.datetime64(self.tradable_from), side="left")
+            )
+            if self.start_index >= len(entry_opens):
+                # Warmup swallowed the whole window. Left alone this produces a
+                # run with zero bars, zero trades and a clean exit — a result
+                # indistinguishable from "the strategy never fired".
+                raise ValueError(
+                    f"tradable_from {self.tradable_from} is at or after the last "
+                    f"{entry_tf} candle ({pd.Timestamp(entry_opens[-1])}): no bar is "
+                    "tradable. Check the warmup/start window."
+                )
 
     def __len__(self) -> int:
         return len(self.frames[self.entry_tf])

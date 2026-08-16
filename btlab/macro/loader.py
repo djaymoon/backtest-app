@@ -30,7 +30,14 @@ from functools import lru_cache
 import pandas as pd
 import yaml
 
-from btlab.data.loader import BACKTEST_MODES, MODES, HoldoutAccessError, SplitBoundsError, get_splits
+from btlab.data.loader import (
+    BACKTEST_MODES,
+    MODES,
+    HoldoutAccessError,
+    SplitBoundsError,
+    apply_warmup,
+    get_splits,
+)
 from btlab.macro.events import CANONICAL_COLUMNS
 from btlab.paths import MACRO_FILE, MACRO_STORE
 
@@ -74,6 +81,7 @@ def load_macro(
     impacts: list[str] | None = None,
     start=None,
     end=None,
+    warmup=None,
     allow_holdout: bool = False,
     store=None,
 ) -> pd.DataFrame:
@@ -82,6 +90,15 @@ def load_macro(
     scopes/kinds/impacts narrow the universe (a strategy should declare the
     smallest set it actually needs — see Strategy.macro_scopes). start/end
     narrow the window further but may never widen it past the split.
+
+    warmup (a pandas-parseable duration) extends the window BACKWARD past the
+    effective start, exactly as in load_candles — same helper, so the two can
+    never disagree about how far back a run reaches. It matters here for the
+    same reason it matters for indicators: without it `ctx.macro(n=1)` returns
+    nothing at a split's opening bars, and positioning.py's week-over-week
+    deltas are NaN on the first row, so a macro-aware strategy is blind over a
+    stretch it is still being scored on. It extends the release-time filter,
+    not the event-time one — a split boundary is a KNOWLEDGE boundary.
 
     Rows are sorted by release_time, which is the order the engine reveals them.
     """
@@ -145,6 +162,7 @@ def load_macro(
 
     lo = start if start is not None else lo
     hi = end if end is not None else hi
+    lo = apply_warmup(lo, warmup, mode)
 
     # release_time, not event_time — see the module docstring
     if lo is not None:

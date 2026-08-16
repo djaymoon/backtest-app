@@ -55,6 +55,8 @@ def compute_stats(trades: pd.DataFrame, equity: pd.DataFrame, starting_equity: f
             "max_drawdown": 0.0,
             "max_drawdown_pct": 0.0,
             "return_pct": 0.0,
+            "min_equity": float(starting_equity),
+            "bankrupt": False,
         }
 
     pnl = trades["pnl"]
@@ -78,4 +80,17 @@ def compute_stats(trades: pd.DataFrame, equity: pd.DataFrame, starting_equity: f
         "max_drawdown": dd_cash,
         "max_drawdown_pct": dd_frac,
         "return_pct": float(pnl.sum() / starting_equity),
+        # There is no margin model, so the engine will happily keep trading an
+        # account that reached zero. These two say whether it did.
+        #
+        # `bankrupt` is what makes the rest of this dict readable: once equity
+        # has gone through zero, `max_drawdown_pct` is dividing by a peak the
+        # account never really had, and a profit factor is being computed over
+        # trades that could not have been placed. The numbers are arithmetically
+        # correct and describe a state that could not exist.
+        #
+        # Modelling the margin call is portfolio construction (not built). This
+        # is only the refusal to let such a run pass for a valid one.
+        "min_equity": float(equity["equity"].min()),
+        "bankrupt": bool(equity["equity"].min() <= 0),
     }

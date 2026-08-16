@@ -67,6 +67,89 @@ _AGG = {
 DERIVABLE = tuple(_RULES)
 
 
+# --- density: the second half of invariant 8 ---------------------------------
+#
+# Rule 1 above stops a bar being INVENTED. It says nothing about a bar being
+# built from almost nothing, which is indistinguishable from a real one in
+# exactly the same way. EURUSD's 2024-12-02 week produced five D1 candles from
+# one minute each; every validator passed them.
+#
+# The measurement that shapes this: a bar is compared against the median of its
+# OWN SLOT IN THE WEEK — (dayofweek, hour-of-bin) — not against a global median.
+# The Sunday session legitimately holds ~120 minutes against a weekday's ~1,440,
+# so a flat median flags every Sunday bar: 666 of EURUSD's 3,904 D1 bars and 662
+# of gold's. Slot-relative, that falls to 21 and 45, and those are the holiday
+# calendar. A guard with 660 false positives per pair is a guard that gets
+# switched off.
+#
+# Thresholds are read off the two real stores (see docs/data_quality.md), NOT
+# picked from 1,440. The lowest LEGITIMATE ratio observed per timeframe:
+#
+#     H1   1.7%   gold holidays — a single stray minute in a 60-minute bin,
+#                 on Memorial Day, Columbus Day, Thanksgiving
+#     H4   5.8%   EURUSD 2023-12-24
+#     D1   4.1%   gold Christmas Day
+#     W1  76.5%   gold 2014-04-13 (Good Friday week)
+#
+# So H1 gets NO abort threshold: 1/60 is the smallest non-zero ratio expressible
+# there, and it occurs legitimately, so no abort can separate signal from
+# holiday. It warns and nothing more. Coarser timeframes abort well below their
+# observed legitimate floor — D1 at 2% still catches the December pathology,
+# which sat at 0.35%.
+#
+# `warn_below` doubles as the DROP threshold for declared FEED_EXCLUSIONS: a bin
+# a declared window thinned past this point is removed rather than warned about,
+# because it is already accounted for. See dukascopy.apply_feed_exclusions.
+DENSITY_THRESHOLDS: dict[str, tuple[float, float | None]] = {
+    # timeframe: (warn_below, abort_below) as a fraction of the slot median
+    "H1": (0.50, None),
+    "H4": (0.50, 0.025),
+    "D1": (0.50, 0.02),
+    "W1": (0.70, 0.40),
+}
+
+
+def source_minute_counts(m1: pd.DataFrame, timeframe: str) -> pd.Series:
+    """Source M1 minutes contributing to each derived bar, indexed by bar open."""
+    tf = normalize_timeframe(timeframe)
+    origin = _WEEK_ANCHOR if tf == "W1" else "epoch"
+    counts = (
+        m1.set_index("time")
+        .resample(_RULES[tf], origin=origin, label="left", closed="left")
+        .size()
+    )
+    return counts[counts > 0]
+
+
+def _slot_of(index: pd.DatetimeIndex, timeframe: str) -> list[tuple[int, int]]:
+    """The structural position that determines a bin's legitimate length."""
+    hours = index.hour if timeframe in ("H1", "H4") else [0] * len(index)
+    return list(zip(index.dayofweek, hours))
+
+
+def bar_density(counts: pd.Series, timeframe: str) -> tuple[pd.Series, dict]:
+    """Each bar's source-minute count as a fraction of its slot's median.
+
+    Returns (ratio indexed like `counts`, {slot: median}).
+
+    The medians are computed from the store being imported, which is
+    self-referential — but with ~650 samples per slot it is stable, and the
+    alternative (a hardcoded expectation) is exactly the kind of assumption that
+    goes stale. The medians are stamped into `.meta.json` so a LATER import can
+    compare against them: a localized defect cannot hide from a slot median, but
+    a systemic one can — a provider halving tick density from some year onward
+    would degrade the median alongside the data and this guard would stay silent
+    throughout. Stored medians are what make that visible.
+    """
+    idx = pd.DatetimeIndex(counts.index)
+    slots = _slot_of(idx, timeframe)
+    by_slot = pd.Series(counts.values, index=pd.MultiIndex.from_tuples(slots))
+    medians = by_slot.groupby(level=[0, 1]).median()
+    expected = by_slot.groupby(level=[0, 1]).transform("median")
+    ratio = pd.Series(counts.values / expected.values, index=idx)
+    return ratio, {f"{d}:{h}": float(v) for (d, h), v in medians.items()}
+
+
 def resample_candles(m1: pd.DataFrame, timeframe: str) -> tuple[pd.DataFrame, int]:
     """Aggregate canonical M1 candles up to `timeframe`.
 

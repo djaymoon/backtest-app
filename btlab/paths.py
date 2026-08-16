@@ -24,6 +24,7 @@ CONFIG_DIR = PROJECT_ROOT / "config"
 SPLITS_FILE = CONFIG_DIR / "splits.yaml"
 COSTS_FILE = CONFIG_DIR / "costs.yaml"
 MACRO_FILE = CONFIG_DIR / "macro.yaml"
+INSTRUMENTS_FILE = CONFIG_DIR / "instruments.yaml"
 
 RESULTS_DIR = PROJECT_ROOT / "results"
 RUNS_DB = RESULTS_DIR / "runs.sqlite"

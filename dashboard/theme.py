@@ -330,6 +330,33 @@ a:focus-visible, button:focus-visible {{
 .pt-bar i.pos {{ left: 50%; background: var(--profit); }}
 .pt-bar i.neg {{ right: 50%; background: var(--loss); }}
 
+/* full-width warning banner — reserved for "this result is not valid", not for
+   "this result is bad". Currently only a run that traded past zero equity. */
+.pt-banner {{
+  border: 1px solid var(--loss);
+  border-left-width: 3px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink);
+}}
+.pt-banner b {{ color: var(--loss); letter-spacing: 0.08em; }}
+
+/* inline warning flag — e.g. a run whose equity went through zero. Deliberately
+   loud: the metrics on such a row are arithmetically correct and describe a
+   state that could not exist, so the row must not read as an ordinary result. */
+.pt-flag {{
+  display: inline-block;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  vertical-align: 1px;
+}}
+
 /* inverted LCD panel (trade inspector only) */
 .pt-lcd {{
   background: var(--panel-dark);

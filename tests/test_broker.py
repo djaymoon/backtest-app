@@ -11,6 +11,7 @@ from datetime import time as dtime
 FLAT = CostModel(
     pair="TEST",
     contract_size=100.0,
+    point=0.001,
     spread_mode="flat",
     flat_spread=0.5,
     sessions=(),
@@ -129,6 +130,7 @@ class TestSessionSpread:
         cm = CostModel(
             pair="TEST",
             contract_size=100.0,
+            point=0.001,
             spread_mode="session",
             flat_spread=0.0,
             sessions=(
@@ -149,6 +151,7 @@ class TestSessionSpread:
 MEASURED = CostModel(
     pair="TEST",
     contract_size=100.0,
+    point=0.001,
     spread_mode="measured",
     flat_spread=0.0,
     sessions=(),
@@ -206,6 +209,7 @@ class TestMeasuredSpreadThroughTheBroker:
 GOLD_SWAP = CostModel(
     pair="XAUUSD",
     contract_size=100.0,
+    point=0.001,
     spread_mode="flat",
     flat_spread=0.0,
     sessions=(),

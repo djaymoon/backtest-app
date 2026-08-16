@@ -91,8 +91,14 @@ python -m btlab.data.importer
 # import Dukascopy M1 exports (bid+ask -> mid) and fan out every derived TF.
 # Needs BOTH sides; one-sided prices bias every SL/TP trigger by a full spread.
 python -m btlab.data.dukascopy
-python -m btlab.data.dukascopy --pair XAUUSD
+python -m btlab.data.dukascopy --pair XAUUSD          # or --pair EURUSD
 python -m btlab.data.dukascopy --allow-single-sided   # accept that bias deliberately
+python -m btlab.data.dukascopy --allow-thin-bars      # accept degenerate derived bars
+python tools/data_quality_audit.py                    # regenerate docs/data_quality.md
+# data/reference/ holds evidence and calibration files ONLY, and is swept by
+# neither importer. Anything left in data/raw/ gets imported — an Exness daily
+# export kept "just as a spread reference" matches the MT5 importer's filename
+# pattern and would land in the store as tradeable data.
 
 # macro layer: ingest -> canonical store -> verify (run verify after EVERY import,
 # and always after changing broker_timezone in config/macro.yaml)
@@ -137,6 +143,14 @@ written to disk; the engine never needs the dashboard.
     M1 plus every timeframe derivable from it via `resample.py`. Records source
     hashes, resample rule, price side and the measured bid/ask spread in each
     `.meta.json`.
+  - `FEED_EXCLUSIONS` in `dukascopy.py` — declared windows of verified provider
+    corruption, cut from the mid series BEFORE validation, with the count and
+    reason reported and stamped into every `.meta.json`. Deliberately named
+    windows carrying their evidence, never a general "drop rows that fail
+    validation": broken OHLC quarantines the whole export, and that guarantee is
+    what stops the next import's corruption becoming silent loss. Same bargain
+    as `cot_release_overrides`. Two entries today, both EURUSD, both upstream
+    (one re-download came back byte-identical).
   - `resample.py` — M1 → higher TF. Open-labelled bars on a fixed epoch-anchored
     grid, no forward-fill (an empty period yields NO bar), and the incomplete final
     bar is always dropped. `spread` aggregates with `first`, not `max`: the engine
@@ -189,6 +203,23 @@ written to disk; the engine never needs the dashboard.
   components reference tokens, never raw hex. Card/table/stat markup is built as
   raw HTML strings and rendered via `ui.html()`, matching the original design
   system almost verbatim.
+- **`btlab/instruments.py`** — per-instrument quote conventions, a sibling of
+  `timeframes.py`, reading `config/instruments.yaml`. The store's `spread`
+  column is integer POINTS, and one point is worth 0.001 on gold's 3-decimal
+  quote and 0.00001 on a 5-decimal FX pair. `dukascopy.py` divides by it on the
+  way in, `engine/costs.py` multiplies by it on the way out; the two must agree
+  or every `measured` fill is mispriced. It lives here because `btlab/data/` may
+  not import from `btlab/engine/`, and because a point size is a property of the
+  instrument, not of the venue that `config/costs.yaml` describes. Adding an
+  instrument (NQ, SPY, a broker's CFD) is a **config line, not a code edit**.
+  `point_size()` **raises** for an undeclared instrument — it was a hardcoded
+  `0.001` in both places until EURUSD arrived, which rounded its measured spread
+  to zero on 99.78% of bars while the import, the validation and the backtest
+  all reported success. The importer independently **derives** the point from
+  the export's own decimal text and **raises on mismatch**; derivation is a
+  cross-check, never a fallback, because a sample can quote coarsely and lie.
+  `observed_tick_size` is reported but never enforced — NQ ticks 0.25 on a
+  2-decimal quote, so tick ≠ point is a fact about futures, not a fault.
 - **`btlab/concepts/`** — key-term dictionary (FVG/zones/structure). NOT BUILT YET:
   blocked until the user writes definitions in `docs/definitions.md` (the format
   spec is in that file). Each term gets one implementation + a hand-checked fixture
@@ -203,6 +234,29 @@ written to disk; the engine never needs the dashboard.
    rules, but filters on **release time, not event time**: a split boundary is a
    knowledge boundary, so a COT report dated inside the training window but
    published after it is correctly withheld from training.
+   The three splits are named for their PURPOSE in `config/splits.yaml`:
+   train = *training* (fit freely), validation = *performance* (a second
+   fitting stage — after the first look it is contaminated like any training
+   data, so never read it as evidence of generalization), holdout =
+   *finalization* (one look, then forward-test). They are contiguous and
+   chronological on purpose: an interleaved training split cannot be handed to
+   the engine as one series, because `costs.rollovers_between()` derives swap
+   from wall-clock timestamps and a position spanning the seam is charged years
+   of it.
+1b. **Warmup is the one sanctioned backward read**: `warmup="90D"` on
+   `load_candles`/`load_macro` extends the window BEFORE the split's left edge
+   so indicators and macro state are primed, and `Feed(tradable_from=...)` +
+   the engine loop's `range(feed.start_index, ...)` make those bars visible but
+   never tradable. Causally legitimate — in real time you would have had that
+   history — and it only reaches backward. It is recorded on the run row
+   (`warmup` column) because it does touch the preceding split's bytes, and
+   because a cold run is genuinely a different run: on XAUUSD a 200-period MA
+   costs a cold start eight months of dead zone, and the 2016-02-08 cross that
+   falls inside it does not recur until 2017-04-06. **The anchor is the
+   EFFECTIVE start** — `split_start(mode, start)`, i.e. the config's `start` when
+   it narrows the window, else the split edge. Anchoring to the split edge
+   instead makes `tradable_from` precede the frame's first bar, `searchsorted`
+   returns 0, and the warmup bars silently become tradable.
 2. **Closed candles only**: `Feed.visible(tf, i)` returns only candles whose close
    time ≤ the current entry candle's close. Guarded by `tests/test_feed.py`.
 2b. **Released macro only**: `MacroFeed.released(i)` returns only events whose
@@ -232,7 +286,11 @@ written to disk; the engine never needs the dashboard.
    never update those constants to match new engine output, and never "improve"
    `strategies/ma_cross/`.
 5. **Costs are never zero by default**: a pair missing from `config/costs.yaml`
-   refuses to run. Gold's spread and swap are now real (measured / read off the
+   refuses to run, and a pair missing from `btlab/instruments.py` refuses too —
+   a defaulted point size misprices every `measured` spread by a power of ten
+   and nothing raises. Spreads/slippage are in PRICE units and therefore
+   instrument-scaled: 0.20 on gold and 0.00008 on EURUSD are both "a typical
+   spread", so never copy a number between pair blocks without rescaling it. Gold's spread and swap are now real (measured / read off the
    Exness spec); `commission_per_lot` and `slippage` are the remaining
    assumptions. **Data source is not execution venue** — candles may come from
    Dukascopy, but costs must model the account you would actually trade on.
@@ -250,12 +308,31 @@ written to disk; the engine never needs the dashboard.
    refuses to load without an explicit `scale` and `fallback` — a default of 1.0
    would silently assert that the data provider and the broker charge the same,
    and a missing fallback would make every unrecorded-spread bar a free trade.
-8. **Derived candles never invent data**: `resample.py` may only aggregate. A
-   period with no source minutes produces no bar (never a forward-filled flat
-   one, which a strategy cannot distinguish from a real candle and would let it
-   "trade" a shut market), and the final partial bar is dropped rather than
-   presented as closed. The bin grid is anchored to a fixed epoch, so
-   re-importing a longer export cannot renumber existing bars.
+8. **Derived candles never invent data, and are dense enough to be what they
+   claim**: `resample.py` may only aggregate. A period with no source minutes
+   produces no bar (never a forward-filled flat one, which a strategy cannot
+   distinguish from a real candle and would let it "trade" a shut market), and
+   the final partial bar is dropped rather than presented as closed. The bin
+   grid is anchored to a fixed epoch, so re-importing a longer export cannot
+   renumber existing bars.
+   **The density half**: a daily bar built from 5 of 1,440 source minutes
+   invents nothing and is equally indistinguishable from a real one — that is
+   how EURUSD's 2024-12-02 week shipped five one-minute daily candles past every
+   validator. `DENSITY_THRESHOLDS` measures each bar against the median of its
+   own **slot in the week** `(dayofweek, hour-of-bin)`, warns below one
+   threshold and aborts below another. Slot-relative is load-bearing: a flat
+   median flags the ordinary Sunday session bar (~120 minutes against a
+   weekday's ~1,440) — 666 of EURUSD's 3,904 D1 bars, versus 21 slot-relative.
+   Thresholds are read off the real stores, not picked: H1 has **no abort at
+   all**, because 1/60 is the smallest ratio it can express and gold hits it
+   legitimately on Memorial Day. `--allow-thin-bars` overrides; thresholds and
+   the computed slot medians are stamped into every `.meta.json` (stored medians
+   are what make *gradual* provider degradation visible later).
+   Declared `FEED_EXCLUSIONS` drop derived bins by the same density measure
+   rather than by intersection — which bins a window damages depends on the
+   resample grid, and "drop every bin it touches" destroys healthy bars
+   (measured: 95.8% D1 and 79.1% W1 on the current anchor).
+   `python tools/data_quality_audit.py` regenerates `docs/data_quality.md`.
 9. **Price side is recorded, never assumed**: the engine uses candle prices
    as-is for SL/TP triggers while charging spread separately as cash, so
    one-sided (bid-only or ask-only) candles put every stop a full spread too far
@@ -265,7 +342,15 @@ written to disk; the engine never needs the dashboard.
    into every `.meta.json`.
 6. **Reproducibility**: every run row in `runs.sqlite` must remain sufficient to
    answer "which settings produced this?" — keep params/costs/data-hash recording
-   intact when touching `save_run`. Macro-aware runs also record `macro_spec`
+   intact when touching `save_run`. Every run must also be reproducible from a
+   config in `config/runs/`; an ad-hoc run leaves a result nobody can rebuild,
+   which is what makes `results/` safe to gitignore.
+   Rows also carry `min_equity` and `bankrupt`. There is no margin model or
+   equity floor — `closed_equity` is unbounded below — so a run will happily
+   trade on from an account that reached zero, and every run in the store has.
+   A drawdown over 100% is **degenerate, not large**: the peak it divides by was
+   never real. The dashboard marks such runs; do not compare them with solvent
+   ones, and do not write a max-drawdown kill criterion until sizing exists. Macro-aware runs also record `macro_spec`
    (declared scopes/impacts/kinds + the macro store's sha256). New columns are
    added via `_ADDED_COLUMNS` in `results/store.py`, which `_connect()` ALTERs in
    on open — editing `_SCHEMA` alone does nothing to an existing database.

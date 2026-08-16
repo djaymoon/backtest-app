@@ -2,7 +2,7 @@ import pandas as pd
 import pytest
 
 import btlab.data.loader as loader_mod
-from btlab.data.loader import load_candles, HoldoutAccessError, SplitBoundsError
+from btlab.data.loader import load_candles, split_start, HoldoutAccessError, SplitBoundsError
 from tests.conftest import make_store_parquet
 
 # Business days spanning all three splits (train <2023 | validation 2023-24 | holdout >=2025)
@@ -59,6 +59,63 @@ class TestSplitEnforcement:
     def test_missing_pair_helpful_error(self, store):
         with pytest.raises(FileNotFoundError):
             load_candles("EURUSDm", "D1", mode="train")
+
+
+class TestWarmup:
+    """Warmup is the ONE sanctioned backward read past a split boundary: it
+    primes indicators with history the strategy would genuinely have had in real
+    time. The bars it loads must never be tradable — that half is enforced by
+    Feed/engine (see TestWarmupIsNotTradable in tests/test_feed.py)."""
+
+    def test_extends_window_backward_by_exactly_the_duration(self, store):
+        cold = load_candles("XAUUSDm", "D1", mode="validation")
+        warm = load_candles("XAUUSDm", "D1", mode="validation", warmup="90D")
+        assert cold["time"].min() >= pd.Timestamp("2023-01-01")
+        assert warm["time"].min() < pd.Timestamp("2023-01-01")
+        # nothing earlier than the boundary minus the warmup ever appears
+        assert warm["time"].min() >= pd.Timestamp("2023-01-01") - pd.Timedelta("90D")
+        assert len(warm) > len(cold)
+
+    def test_does_not_extend_forward(self, store):
+        warm = load_candles("XAUUSDm", "D1", mode="validation", warmup="90D")
+        assert warm["time"].max() < pd.Timestamp("2025-01-01")
+
+    def test_anchors_to_the_start_override_not_the_split_edge(self, store):
+        # This is the bug the split_start() helper exists to prevent: anchoring
+        # warmup (and tradable_from) to the split edge when the caller narrowed
+        # the window would reach back a year instead of 90 days.
+        warm = load_candles(
+            "XAUUSDm", "D1", mode="validation", start="2024-01-01", warmup="90D"
+        )
+        assert warm["time"].min() >= pd.Timestamp("2024-01-01") - pd.Timedelta("90D")
+        assert warm["time"].min() < pd.Timestamp("2024-01-01")
+        assert split_start("validation", "2024-01-01") == pd.Timestamp("2024-01-01")
+
+    def test_noop_when_the_split_has_no_left_edge(self, store):
+        # train starts at null: there is nothing to warm up from.
+        cold = load_candles("XAUUSDm", "D1", mode="train")
+        warm = load_candles("XAUUSDm", "D1", mode="train", warmup="90D")
+        assert len(warm) == len(cold)
+        assert split_start("train") is None
+
+    def test_rejected_in_display_mode(self, store):
+        with pytest.raises(ValueError, match="display"):
+            load_candles("XAUUSDm", "D1", mode="display", warmup="90D")
+
+    def test_negative_warmup_rejected(self, store):
+        with pytest.raises(ValueError, match="non-negative"):
+            load_candles("XAUUSDm", "D1", mode="validation", warmup="-30D")
+
+    def test_does_not_bypass_the_bounds_check(self, store):
+        # warmup relaxes the RESULT of the bounds check, never the check itself:
+        # an out-of-split request still fails loudly.
+        with pytest.raises(SplitBoundsError):
+            load_candles("XAUUSDm", "D1", mode="validation", start="2022-01-01", warmup="90D")
+
+    def test_split_start_returns_the_split_edge_by_default(self, store):
+        assert split_start("validation") == pd.Timestamp("2023-01-01")
+        assert split_start("holdout") == pd.Timestamp("2025-01-01")
+        assert split_start("display") is None
 
 
 class TestSplitsConfig:

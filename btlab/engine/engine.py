@@ -46,7 +46,12 @@ def run_backtest(
     entry_frame = feed.frames[feed.entry_tf]
 
     times, equities = [], []
-    for i in range(len(feed)):
+    # Warmup candles (i < start_index) are stepped over entirely: on_bar is never
+    # called, so no signal can exist before the boundary and the broker needs no
+    # guard of its own. They stay fully visible via feed.visible() — that is what
+    # they are for. Skipping them also keeps them out of the equity curve, which
+    # is where results/store.py reads data_start from.
+    for i in range(feed.start_index, len(feed)):
         bar = feed.entry_bar(i)
         broker.process_bar(bar)
         signal = strategy.on_bar(Context(feed, i, broker, strategy.params, macro_feed))
