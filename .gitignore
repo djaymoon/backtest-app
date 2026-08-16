@@ -20,8 +20,16 @@ venv/
 #
 # If you ever decide the run history is itself research worth keeping, delete
 # these two lines — nothing in the code depends on results/ being ignored.
-results/
-data/quarantine/
+#
+# ANCHORED with a leading slash, and that is load-bearing: a bare `results/`
+# matches a directory of that name at ANY depth, so it also ignored
+# `btlab/results/` — the results-store SOURCE module. `store.py` and its
+# `__init__.py` were never committed, and `btlab/runner.py` plus
+# `dashboard/common.py` both import from them, so a fresh clone could not run
+# the runner or open the dashboard. The rule is about engine OUTPUT; anchor it
+# to the output directory.
+/results/
+/data/quarantine/
 
 # --- Bulk tick-derived data --------------------------------------------------
 # Added when the Dukascopy M1 feed landed (2026-08-01). The policy below was
