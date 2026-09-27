@@ -39,6 +39,7 @@ import time
 import numpy as np
 import pandas as pd
 
+from btlab.engine.broker import Broker
 from btlab.engine.contract import EntrySignal, Strategy
 from btlab.engine.costs import CostModel
 from btlab.engine.engine import run_backtest
@@ -64,7 +65,12 @@ class MacroReader(Strategy):
     timeframes = ["M1"]
     uses_macro = True
 
-    AHEAD = pd.Timedelta(hours=4)
+    # Five minutes, not four hours. Events arrive every 20 minutes, so a 4-hour
+    # window was ALWAYS non-empty: the blackout never lifted, the probe never
+    # traded, and the "realistic hot path" had an empty trade list. Measured
+    # 2026-09-27: with the original `closed_equity` re-sum reinstated, this
+    # guard read 1.05x and passed. See test_probe_actually_trades below.
+    AHEAD = pd.Timedelta(minutes=5)
 
     def on_bar(self, ctx):
         ctx.macro(scope="USD", n=5)
@@ -129,6 +135,37 @@ def test_per_bar_cost_does_not_grow_with_run_length() -> None:
         "grows with the run — see the module docstring for the two previous "
         "instances and their fixes."
     )
+
+
+def test_probe_actually_trades() -> None:
+    """The fixture must exercise what it claims to. A probe that never opens a
+    position leaves the trade list empty, and a guard over an empty list cannot
+    see anything that scales with it."""
+    feed = Feed({"M1": _candles(LARGE)}, entry_tf="M1")
+    result = run_backtest(MacroReader({}), feed, COSTS, macro_feed=MacroFeed(_events(LARGE), feed))
+    assert len(result.trades) >= 100
+    assert {"sl", "tp"} <= set(result.trades["exit_reason"])
+
+
+class _Unreadable(list):
+    """A trade list that refuses to be iterated or summed."""
+
+    def __iter__(self):
+        raise AssertionError("closed_equity read the whole trade list")
+
+
+def test_closed_equity_does_not_read_the_trade_list() -> None:
+    """The mechanism behind the first instance, pinned directly, like the two
+    MacroFeed pins below.
+
+    The ratio test cannot catch this one at any size a test can afford: the
+    engine's baseline is ~400 us/bar, and summing even thousands of trades
+    adds only a few percent until the run is M1-long. So assert the property
+    itself: equity is a running total, never a re-sum of `trades`."""
+    broker = Broker(costs=COSTS)
+    broker.trades = _Unreadable()
+    broker._realized_pnl = 123.0
+    assert broker.closed_equity == broker.starting_equity + 123.0
 
 
 def test_released_returns_a_slice_not_a_copy() -> None:

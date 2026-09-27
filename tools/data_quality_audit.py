@@ -25,10 +25,18 @@ from pathlib import Path
 
 import pandas as pd
 
+from btlab.data.dukascopy import FEED_EXCLUSIONS
 from btlab.data.resample import DENSITY_THRESHOLDS, bar_density, source_minute_counts
 from btlab.paths import PROJECT_ROOT, STORE_DIR
+from btlab.timeframes import bar_duration
 
 OUT = PROJECT_ROOT / "docs" / "data_quality.md"
+
+# Audited timeframes. D1NY is the session-anchored daily store (17:00 New York),
+# the one PCR Layer 1 reads; its brief skips "retained-but-clipped bars" by
+# reference to this document, so it has to be here.
+TIMEFRAMES = ("H1", "H4", "D1", "D1NY", "W1")
+SESSION_TFS = ("D1NY",)
 
 
 def _nth_weekday(year: int, month: int, weekday: int, n: int) -> pd.Timestamp:
@@ -96,12 +104,20 @@ def dst_transition_dates(years) -> set:
 
 
 def classify(ts: pd.Timestamp, timeframe: str, holidays: dict, dst: set) -> str:
-    """Why is this bar thin? Ordered most specific first."""
+    """Why is this bar thin? Ordered most specific first.
+
+    For a session-anchored timeframe `ts` must be the bar's SESSION_DATE, the
+    trading day, never its label. The label of Monday's D1NY bin is Sunday 17:00
+    New York, so classifying by label would file every thin Monday session as
+    "Sunday session" and every Christmas Day session as Christmas Eve.
+    """
     day = ts.normalize()
     if day in holidays:
         return f"holiday: {holidays[day]}"
     if ts.date() in dst:
         return "DST transition (week open shifts an hour)"
+    if timeframe in SESSION_TFS:
+        return "UNEXPLAINED"
     if ts.dayofweek == 6:
         return "Sunday session (opens 22:00 or 23:00 UTC)"
     if timeframe in ("H1", "H4") and ts.hour in (16, 17, 18, 20, 21, 22, 23):
@@ -118,22 +134,39 @@ def audit_pair(pair: str) -> dict:
     holidays, dst = us_market_holidays(years), dst_transition_dates(years)
 
     result = {}
-    for tf in ("H1", "H4", "D1", "W1"):
+    for tf in TIMEFRAMES:
         path = STORE_DIR / pair / f"{tf}.parquet"
         if not path.exists():
             continue
-        stored = pd.read_parquet(path, columns=["time"])
+        session = tf in SESSION_TFS
+        stored = pd.read_parquet(path, columns=["time", "session_date"] if session else ["time"])
         counts = source_minute_counts(m1, tf)
         ratio, _ = bar_density(counts, tf)
         r = ratio.reindex(stored["time"]).dropna()
         warn, abort = DENSITY_THRESHOLDS[tf]
+        # A session-anchored bar is NAMED by its trading day, never its label.
+        name_of = (dict(zip(stored["time"], stored["session_date"])) if session
+                   else None)
 
         buckets: dict[str, list] = {}
         for ts, v in r[r < warn].sort_values().items():
-            buckets.setdefault(classify(ts, tf, holidays, dst), []).append(
-                (ts, int(counts.get(ts, 0)), float(v))
+            named = pd.Timestamp(name_of[ts]) if session else ts
+            buckets.setdefault(classify(named, tf, holidays, dst), []).append(
+                (named, int(counts.get(ts, 0)), float(v))
             )
+        # Bars KEPT although a declared exclusion window removed some of their
+        # minutes. Too dense to warn, so they never appear among the thin bars,
+        # yet their extremes come from an incomplete session. The PCR brief
+        # (section 5) skips setups touching them, by reference to this list.
+        span = pd.Timedelta(bar_duration(tf))
+        clipped = []
+        for start, end, _reason in FEED_EXCLUSIONS.get(pair, []):
+            lo, hi = pd.Timestamp(start), pd.Timestamp(end)
+            for ts, v in r[(r.index < hi) & (r.index + span > lo)].items():
+                named = pd.Timestamp(name_of[ts]) if session else ts
+                clipped.append((named, int(counts.get(ts, 0)), float(v), f"{start} -> {end}"))
         result[tf] = {
+            "clipped": sorted(clipped),
             "bars": int(len(r)),
             "median_minutes": int(counts.reindex(r.index).median()),
             "p1": float(r.quantile(0.01)),
@@ -189,15 +222,37 @@ def render(audits: dict[str, dict]) -> str:
             if not buckets:
                 continue
             L += [f"### {pair} {tf} — thin bars, classified", ""]
+            if tf in SESSION_TFS:
+                L += ["Named by `session_date` (the trading day), not by the bin label, "
+                      "which is a day earlier: Monday's session opens Sunday 17:00 New York.",
+                      ""]
             for name in sorted(buckets, key=lambda k: (k == "UNEXPLAINED", k)):
                 rows = buckets[name]
                 L.append(f"- **{name}** — {len(rows)} bar(s)")
                 if name == "UNEXPLAINED" or len(rows) <= 4:
                     for ts, mins, v in rows[:12]:
-                        L.append(f"  - `{ts:%Y-%m-%d %H:%M}` — {mins:,} minutes, {v:.1%} of slot median")
+                        when = f"{ts:%Y-%m-%d}" if tf in SESSION_TFS else f"{ts:%Y-%m-%d %H:%M}"
+                        L.append(f"  - `{when}` — {mins:,} minutes, {v:.1%} of slot median")
                     if len(rows) > 12:
                         L.append(f"  - …and {len(rows) - 12} more")
             L.append("")
+    clipped_rows = [(p, tf, row) for p, tfs in audits.items() for tf, d in tfs.items()
+                    for row in d.get("clipped", [])]
+    L += ["## Bars retained inside a declared exclusion window", "",
+          "Kept at import because they stayed dense enough to be real, but some of "
+          "their source minutes were cut by a `FEED_EXCLUSIONS` window, so their "
+          "high/low come from an incomplete session. Anything that compares "
+          "extremes should skip them (PCR Layer 1 brief, section 5). Session-anchored "
+          "bars are named by `session_date`.", ""]
+    if clipped_rows:
+        L += ["| pair | TF | bar | source minutes | density | window |", "|---|---|---|---|---|---|"]
+        for p, tf, (ts, mins, v, window) in clipped_rows:
+            when = f"{ts:%Y-%m-%d}" if tf in SESSION_TFS else f"{ts:%Y-%m-%d %H:%M}"
+            L.append(f"| {p} | {tf} | `{when}` | {mins:,} | {v:.1%} | {window} |")
+    else:
+        L.append("None: every bar a declared window touched was dropped.")
+    L.append("")
+
     unexplained = {
         (p, tf): d["buckets"].get("UNEXPLAINED", [])
         for p, tfs in audits.items() for tf, d in tfs.items()
@@ -207,11 +262,13 @@ def render(audits: dict[str, dict]) -> str:
     # statement about the provider, not about either market. Worth separating:
     # one feed dropping minutes is a data question, both feeds dropping the same
     # minutes is an outage, and neither is a defect in the instrument.
-    seen: dict[pd.Timestamp, set] = {}
-    for (p, _tf), rows in unexplained.items():
+    # Keyed per timeframe: a D1NY trading day and an H1 instant can share a
+    # timestamp without describing the same span of time.
+    seen: dict[tuple, set] = {}
+    for (p, tf), rows in unexplained.items():
         for ts, _m, _v in rows:
-            seen.setdefault(ts, set()).add(p)
-    shared = {ts for ts, pairs in seen.items() if len(pairs) > 1}
+            seen.setdefault((tf, ts), set()).add(p)
+    shared = {ts for (_tf, ts), pairs in seen.items() if len(pairs) > 1}
 
     L += ["## Verdict", ""]
     if unexplained:

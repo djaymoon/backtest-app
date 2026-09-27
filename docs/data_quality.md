@@ -30,6 +30,7 @@ computed from their rules (`us_market_holidays`), not listed as dates.
 | H1 | 77,824 | 60 | 91.7% | 1.7% | 50% | — | 25 |
 | H4 | 20,115 | 240 | 69.4% | 5.8% | 50% | 2.5% | 19 |
 | D1 | 3,904 | 1,433 | 65.9% | 5.8% | 50% | 2.0% | 20 |
+| D1NY | 3,248 | 1,438 | 97.6% | 14.3% | 50% | 2.0% | 9 |
 | W1 | 651 | 7,183 | 80.0% | 78.2% | 70% | 40.0% | 0 |
 
 ### EURUSD H1 — thin bars, classified
@@ -65,6 +66,12 @@ computed from their rules (`us_market_holidays`), not listed as dates.
   - `2017-12-24 00:00` — 57 minutes, 32.9% of slot median
 - **holiday: New Year's Day** — 9 bar(s)
 
+### EURUSD D1NY — thin bars, classified
+
+Named by `session_date` (the trading day), not by the bin label, which is a day earlier: Monday's session opens Sunday 17:00 New York.
+
+- **holiday: Christmas Day** — 9 bar(s)
+
 ## XAUUSD
 
 | TF | bars | median minutes | p1 | min | warn < | abort < | thin bars |
@@ -72,6 +79,7 @@ computed from their rules (`us_market_holidays`), not listed as dates.
 | H1 | 73,886 | 60 | 98.3% | 1.7% | 50% | — | 63 |
 | H4 | 19,998 | 240 | 50.0% | 23.3% | 50% | 2.5% | 136 |
 | D1 | 3,888 | 1,379 | 49.2% | 4.1% | 50% | 2.0% | 44 |
+| D1NY | 3,227 | 1,380 | 82.6% | 78.1% | 50% | 2.0% | 0 |
 | W1 | 652 | 6,898 | 77.1% | 76.5% | 70% | 40.0% | 0 |
 
 ### XAUUSD H1 — thin bars, classified
@@ -153,6 +161,17 @@ computed from their rules (`us_market_holidays`), not listed as dates.
   - `2023-01-02 00:00` — 58 minutes, 4.2% of slot median
   - `2017-01-02 00:00` — 60 minutes, 4.3% of slot median
 - **holiday: New Year's Day** — 7 bar(s)
+
+## Bars retained inside a declared exclusion window
+
+Kept at import because they stayed dense enough to be real, but some of their source minutes were cut by a `FEED_EXCLUSIONS` window, so their high/low come from an incomplete session. Anything that compares extremes should skip them (PCR Layer 1 brief, section 5). Session-anchored bars are named by `session_date`.
+
+| pair | TF | bar | source minutes | density | window |
+|---|---|---|---|---|---|
+| EURUSD | H4 | `2024-10-09 20:00` | 177 | 74.1% | 2024-10-09 23:00 -> 2024-10-11 00:00 |
+| EURUSD | D1 | `2024-10-09 00:00` | 1,377 | 95.8% | 2024-10-09 23:00 -> 2024-10-11 00:00 |
+| EURUSD | D1NY | `2024-10-11` | 1,258 | 87.5% | 2024-10-09 23:00 -> 2024-10-11 00:00 |
+| EURUSD | W1 | `2024-10-06 00:00` | 5,683 | 79.1% | 2024-10-09 23:00 -> 2024-10-11 00:00 |
 
 ## Verdict
 
