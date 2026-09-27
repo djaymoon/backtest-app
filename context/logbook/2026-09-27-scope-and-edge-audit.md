@@ -84,3 +84,62 @@ by no strategy. The `with_deltas` warmup "open question" was already closed by
   validation pre-registration gate.
 - `docs/kill_criteria.md` is still empty, and there is no written PCR-abandon
   criterion.
+
+---
+
+## Part 2 — working the suggested order (same session)
+
+**Step 1: committed and pushed**, in three commits. `definitions.md` (with the
+interpretation log) went on its own, `fd10104`, because that commit is the
+anchor every blind mark will point back to. `HEAD:docs/definitions.md` is now
+`b10a101`, the six-term version.
+
+**Step 2: `definitions_sha()` fixed.**
+
+- It returns `""` unless the working copy exactly matches a committed version.
+  Modified, staged, untracked and no-repo are all refused; each is tested in a
+  throwaway git repo.
+- The loader now resolves the recorded sha against the file's own history,
+  rather than regex-checking its shape:
+  - it raises when the sha was never a version of the file;
+  - it warns when the sha is an older version, because the marks predate a rule
+    change that should be in the interpretation log;
+  - it warns when git cannot answer, so a check that did not run never looks
+    like a pass.
+- The new tests go red against the old implementation.
+
+**Step 3 is the author's**, and step 4 needs a pre-registered reading from the
+author before it runs. Neither was started.
+
+**Step 5: `verify.py` check 8** compares each COT release with the MT5
+calendar's `CFTC …` rows. It flags exactly the 41 report dates, and the
+verifier now exits 1, which is correct. Two of the five periods with no
+calendar row (2023-02-07, 2023-02-28) sit inside the ION window, so they are
+likely early too but unverifiable from this source. **The store is not
+corrected.** That needs sourced override dates and a `--replace` re-import, and
+it is the author's call. `tests/test_macro_verify.py` is the verifier's first
+test file.
+
+**Step 6: three pieces.**
+
+- **Scaling guard.** The probe now trades (160 trades, SL and TP exits),
+  asserted by `test_probe_actually_trades`. The ratio test still cannot see a
+  trade-list quadratic at any affordable size, so `closed_equity` is pinned by
+  its mechanism instead: it must not iterate `trades`. That pin goes red on the
+  original bug.
+- **Layering test.** `tests/test_layering.py` is an AST import scan with a
+  planted-violation self-test and a non-vacuity check per layer. It found no
+  real violation; strategy `pages/` are viewer-side by design.
+- **`data_quality_audit.py` covers D1NY.**
+  - D1NY bars are classified and named by `session_date`, because the
+    label-based "Sunday session" rule would misfile every thin Monday session.
+    EURUSD D1NY has 9 thin bars, all Christmas Day sessions; XAUUSD has none.
+  - A new section lists bars **retained inside a declared exclusion window**:
+    too dense to warn, but with clipped extremes. This is exactly what brief §5
+    tells Layer 1 to skip. EURUSD D1NY session 2024-10-11 is at 87.5%.
+  - The rest of `docs/data_quality.md` is byte-identical.
+
+**Tests: 557 passed** (516 → 557).
+
+**Still open:** steps 3 and 4 (the author's), the COT store correction, and
+everything in "Before bucket 3".

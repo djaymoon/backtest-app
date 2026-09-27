@@ -638,7 +638,11 @@ answers a question nobody has asked yet.
 
 ---
 
-## Suggested order (smallest first; nothing here is done)
+## Suggested order (smallest first)
+
+**Status, end of 2026-09-27:** steps 1, 2 and 6 are DONE and step 5's check is
+DONE (the store correction is not). Steps 3 and 4 are the author's. Details are
+in the logbook entry, part 2. Test count 557.
 
 1. **Commit and push** the working tree, definitions included. (Minutes. Unblocks
    marking; removes 40 days of single-copy risk.)

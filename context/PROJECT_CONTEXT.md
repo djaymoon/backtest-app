@@ -378,7 +378,7 @@ construction — in that order.
 | Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
 | Concepts | `btlab/concepts/` | 🚫 still unbuilt — but no longer blocked on the DOCUMENT: six D1NY terms (swing point, inside bar, outside bar, sandwich, umbrella, liquidity pool) were drafted 2026-08-19 and sit at the author's review gate with six `[BRIEF SILENT]` questions. Nothing may be implemented from a draft, and the gate is deliberate — the blind fixtures are marked against this text and record its git sha |
 
-**Tests:** ✅ **429 passed** (`python -m pytest tests -q`). Was 127 eight
+**Tests:** ✅ **557 passed** as of 2026-09-27 (`python -m pytest tests -q`); the history below is kept as it was written. Earlier: **429 passed** (`python -m pytest tests -q`). Was 127 eight
 syncs ago; `test_resample.py` and `test_dukascopy.py` took it to 165, the macro
 COT/perf/dashboard work to 183, the measured-spread cost model and its
 follow-ups to 336, the COT causality audit 30 more

@@ -144,7 +144,12 @@ importer logs a warning and skips that source if it is absent).
 ## Architecture
 
 Three strictly separated layers. The dashboard only READS what the engine has
-written to disk; the engine never needs the dashboard.
+written to disk; the engine never needs the dashboard. **Enforced by
+`tests/test_layering.py`** (an AST import scan, added 2026-09-27; until then
+this was prose only): data never imports engine/macro/results/runner; macro and
+engine never import results/runner/dashboard; the dashboard and strategy
+`pages/` never import the runner, engine loop or broker; and `save_run` is
+imported nowhere but `btlab/runner.py`. Add a rule there, not here.
 
 - **`btlab/data/`** — CSV import → canonical parquet (`data/store/{PAIR}/{TF}.parquet`)
   with validation/quarantine, and the **split-aware loader** (`loader.py`), which is
@@ -180,6 +185,13 @@ written to disk; the engine never needs the dashboard.
     `meta.json` records the source store's sha256 (divergence WARNS, never
     raises — the copy is still valid) and the **git sha of `docs/definitions.md`
     at marking time**, which is the evidence that a mark predates any result.
+    `definitions_sha()` returns `""` unless the working copy IS a committed
+    version (a modified file used to stamp HEAD's OLD blob: for five weeks that
+    was the 77-line stub). The loader resolves the recorded sha against the
+    file's own git history: it raises if the sha was never a version, and warns
+    if it is an older one or if git cannot answer. A blob proves WHICH text,
+    never WHEN; "before" rests on commit order (definitions → marks → detector)
+    pushed to `origin`.
     Two sets, never merged and never addressable by a bare name: `blind/`
     (train only, proves the rule is mechanical) and `worked_examples/`
     (validation, the source's own marks — `meta.json` MUST carry
@@ -559,7 +571,13 @@ the real-data re-run rather than accepting them.
   slices of it, for the same reason. `tests/test_engine_scaling.py` is the
   standing guard: it runs the loop at two sizes an octave apart and compares
   cost **per bar**. No correctness test can catch this class — the answers stay
-  right, the run just never finishes.
+  right, the run just never finishes. **The ratio test alone cannot see a
+  quadratic in the TRADE list** at any size a test can afford (a ~400 µs/bar
+  baseline swamps it; measured 1.05× with the original bug reinstated, and until
+  2026-09-27 its probe made zero trades), so each known instance is ALSO pinned
+  by its mechanism: `closed_equity` must not iterate `trades`; `released()` and
+  `upcoming()` must return slices, not copies. A new per-bar read gets a pin of
+  its own.
 - A strategy opts into macro by DECLARING its universe, exactly like `timeframes`;
   the runner loads that and only that, then records it on the run:
 
@@ -638,6 +656,17 @@ the real-data re-run rather than accepting them.
   Correcting a release **re-keys the row** (`release_ts_utc` is in `DEDUP_KEYS`),
   so `check_rekeyed_cot` refuses a merge that would leave one report with two
   releases; use `--replace`.
+  **The overrides are NOT complete, and check 7 cannot tell.** Check 7 tests that
+  the rule was APPLIED, not that it is TRUE. Found 2026-09-27: federal-holiday
+  weeks publish on the MONDAY after (CFTC release schedule), 38 weeks at 72 h
+  early; and the Feb 2023 ION ransomware postponement (CFTC press release
+  8662-23) is absent, 14–21 days early, in validation. **`verify.py` check 8**
+  compares every COT release with the MT5 calendar's own `CFTC …` rows, an
+  independent record of the print time. It needs no holiday or outage list, it
+  agrees exactly with the declared 2018-19 overrides, and it fails on any
+  release EARLIER than the calendar (look-ahead). A later one is reported, not
+  failed. Until the store is corrected it exits 1 on 41 report dates, and that
+  exit is correct.
 - Trade `overlays` (recorded on `EntrySignal`) follow the shape documented in
   `dashboard/pages/trade_inspector.py` — boxes `{top, bottom, from, to, label}`,
   lines `{price, label}`.
