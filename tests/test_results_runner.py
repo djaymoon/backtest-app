@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from btlab.results.store import list_runs, load_run, delete_run
-from btlab.runner import run_batch
+from btlab.runner import run_batch, run_one
 from tests.conftest import make_store_parquet
 
 
@@ -110,6 +110,36 @@ class TestRunnerEndToEnd:
         config = dict(SMOKE, mode="holdout")
         with pytest.raises(SystemExit):
             run_batch(config)
+
+    def test_display_mode_config_refused(self, trending_store):
+        """`display` loads the full store with no tradable boundary. The loader
+        is right to offer it (the dashboard needs it); the runner must refuse
+        it. Guards invariant 1 at the one point it was still open."""
+        config = dict(SMOKE, mode="display")
+        with pytest.raises(SystemExit, match="display"):
+            run_batch(config)
+        assert len(list_runs()) == 0  # refused BEFORE any run was written
+
+    def test_display_mode_refused_even_with_allow_holdout(self, trending_store):
+        """--allow-holdout unlocks holdout, not 'anything outside the splits'."""
+        with pytest.raises(SystemExit, match="display"):
+            run_batch(dict(SMOKE, mode="display"), allow_holdout=True)
+
+    def test_unknown_mode_names_itself_and_the_permitted_set(self, trending_store):
+        with pytest.raises(SystemExit, match="typo") as exc:
+            run_batch(dict(SMOKE, mode="typo"))
+        for permitted in ("train", "validation", "holdout"):
+            assert permitted in str(exc.value)
+
+    def test_run_one_refuses_display_directly(self, trending_store):
+        """run_batch delegates here, but run_one is reachable without a config."""
+        with pytest.raises(SystemExit, match="display"):
+            run_one(
+                strategy_name="ma_cross",
+                pair="XAUUSDm",
+                params={"fast": 5, "slow": 20, "sl_distance": 100.0},
+                mode="display",
+            )
 
     def test_undeclared_param_in_config_fails(self, trending_store):
         config = {

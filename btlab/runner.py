@@ -4,7 +4,9 @@
 
 Config format (yaml):
 
-    mode: train                  # train | validation | holdout
+    mode: train                  # train | validation | holdout — and ONLY these.
+                                 # 'display' is a loader mode for the dashboard
+                                 # and is refused here; see _require_backtest_mode.
     starting_equity: 10000
     warmup: 90D                  # optional batch-wide default; a run may override
     runs:
@@ -42,7 +44,7 @@ import sys
 
 import yaml
 
-from btlab.data.loader import load_candles, split_start
+from btlab.data.loader import BACKTEST_MODES, load_candles, split_start
 from btlab.data.importer import store_path
 from btlab.engine.costs import get_cost_model
 from btlab.engine.engine import run_backtest
@@ -107,6 +109,33 @@ def _build_macro(cls, feed, *, mode, start, end, warmup, allow_holdout):
     return MacroFeed(events, feed), spec
 
 
+def _require_backtest_mode(mode: str) -> None:
+    """Refuse any mode that is not one of the three split modes.
+
+    `display` is the one that matters. It is a legal mode in the loader and it
+    is CORRECT there — it returns the full store, and the read-only dashboard is
+    its only legitimate consumer, so truncating it would break the legitimate
+    caller in order to stop an illegitimate one. The guard therefore belongs
+    here, at the runner.
+
+    Left open, `mode: display` in a run config backtests train, validation AND
+    holdout in one pass: `load_candles` sets `lo, hi = None, None`, and
+    `split_start("display")` returns None so `Feed.tradable_from` is None and
+    every bar — including every warmup bar — is tradable. The run then records
+    `mode="display"` in a column whose schema comment reads
+    `train | validation | holdout`, so the contamination is filed as an oddity
+    rather than an alarm.
+    """
+    if mode not in BACKTEST_MODES:
+        raise SystemExit(
+            f"Config requests mode {mode!r}, which is not a backtest mode. "
+            f"Permitted: {', '.join(BACKTEST_MODES)}. "
+            "'display' loads the FULL store — train, validation and holdout — "
+            "with no tradable_from boundary; it exists for the read-only "
+            "dashboard only, never for a backtest."
+        )
+
+
 def run_one(
     *,
     strategy_name: str,
@@ -121,6 +150,7 @@ def run_one(
     allow_holdout: bool = False,
 ) -> str:
     """Execute a single backtest and persist it. Returns the run_id."""
+    _require_backtest_mode(mode)
     cls = load_strategy_class(strategy_name)
     resolved = resolve_params(strategy_name, params)
     strategy = cls(resolved)
@@ -167,6 +197,7 @@ def run_one(
 
 def run_batch(config: dict, allow_holdout: bool = False) -> list[str]:
     mode = config.get("mode", "train")
+    _require_backtest_mode(mode)
     if mode == "holdout" and not allow_holdout:
         # loader would refuse anyway; fail before doing any work
         raise SystemExit("Config requests holdout data: re-run with --allow-holdout if you truly mean it.")

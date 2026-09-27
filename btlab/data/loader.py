@@ -23,12 +23,14 @@ seen. It does read bytes belonging to the preceding split, which is why it is
 explicit, bounded, and recorded on every run row rather than applied silently.
 """
 
+import json
+import warnings
 from functools import lru_cache
 
 import pandas as pd
 import yaml
 
-from btlab.paths import SPLITS_FILE, FIXTURES_DIR
+from btlab.paths import SPLITS_FILE
 from btlab.data.importer import store_path
 
 BACKTEST_MODES = ("train", "validation", "holdout")
@@ -61,6 +63,59 @@ def get_splits() -> dict[str, tuple[pd.Timestamp | None, pd.Timestamp | None]]:
     if not (splits["validation"][1] and splits["holdout"][0] and splits["validation"][1] <= splits["holdout"][0]):
         raise ValueError("splits.yaml: validation.end must be <= holdout.start")
     return splits
+
+
+@lru_cache(maxsize=32)
+def _sha256_cached(path_str: str, mtime_ns: int, size: int) -> str:
+    """sha256 of a file, memoized on (path, mtime, size).
+
+    Keyed on the stat rather than the path alone so a rebuilt store is re-hashed
+    rather than served stale. ~0.1s for a 98 MB M1 parquet, paid once per
+    process — a backtest loads each store once, and the dashboard is long-lived.
+    """
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path_str, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _warn_if_source_drifted(path) -> None:
+    """Warn when a derived store no longer matches the M1 it was built from.
+
+    Session-anchored stores (D1NY) are built by btlab/data/session_store.py from
+    the STORE's M1, not by the raw importer — which is what makes "the existing
+    D1 is byte-identical" a fact rather than a claim about pipeline determinism.
+    The price is that re-running `python -m btlab.data.dukascopy` refreshes M1
+    and every epoch-anchored timeframe, but silently leaves this one behind.
+
+    A warning, never a raise: the store is not corrupt, it is stale, and the
+    caller may legitimately be reading history that predates the re-import. But
+    it must not be SILENT — a daily store quietly describing a superseded M1 is
+    the same shape as the five representation defects already in the register.
+    """
+    meta_path = path.with_suffix(".meta.json")
+    if not meta_path.exists():
+        return
+    try:
+        recorded = json.loads(meta_path.read_text()).get("source_m1_sha256")
+    except (ValueError, OSError):
+        return
+    if not recorded:
+        return
+    m1 = path.parent / "M1.parquet"
+    if not m1.exists():
+        return
+    st = m1.stat()
+    if _sha256_cached(str(m1), st.st_mtime_ns, st.st_size) != recorded:
+        warnings.warn(
+            f"{path.name} was derived from an M1 store whose sha256 no longer matches "
+            f"{m1}. The M1 store has been re-imported since; rebuild with "
+            f"`python -m btlab.data.session_store --pair {path.parent.name}`.",
+            stacklevel=3,
+        )
 
 
 def apply_warmup(lo, warmup, mode: str):
@@ -142,6 +197,7 @@ def load_candles(
             "Run `python -m btlab.data.importer` after placing the CSV in data/raw/."
         )
     df = pd.read_parquet(path)
+    _warn_if_source_drifted(path)
 
     if mode == "display":
         lo, hi = None, None
@@ -166,11 +222,3 @@ def load_candles(
     if hi is not None:
         df = df[df["time"] < hi]
     return df.reset_index(drop=True)
-
-
-def load_fixture(name: str) -> pd.DataFrame:
-    """Load a hand-checked fixture slice from data/fixtures/<name>.parquet."""
-    path = FIXTURES_DIR / f"{name}.parquet"
-    if not path.exists():
-        raise FileNotFoundError(f"fixture {name!r} not found at {path}")
-    return pd.read_parquet(path)

@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 import btlab.data.importer as importer_mod
+import btlab.data.fixtures as fixtures_mod
 import btlab.data.loader as loader_mod
 import btlab.macro.loader as macro_loader_mod
 import btlab.results.store as store_mod
@@ -28,7 +29,9 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(importer_mod, "RAW_DIR", raw)
     monkeypatch.setattr(importer_mod, "STORE_DIR", store)
     monkeypatch.setattr(importer_mod, "QUARANTINE_DIR", quarantine)
-    monkeypatch.setattr(loader_mod, "FIXTURES_DIR", fixtures)
+    monkeypatch.setattr(fixtures_mod, "FIXTURES_DIR", fixtures)
+    for name in ("blind", "worked_examples"):
+        (fixtures / name).mkdir()
 
     splits_file = tmp_path / "splits.yaml"
     splits_file.write_text(

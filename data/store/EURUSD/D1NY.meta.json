@@ -1,0 +1,337 @@
+{
+  "source": {
+    "bid": "EURUSD_1 Min_Bid_2014.01.14_2026.07.17.csv",
+    "ask": "EURUSD_1 Min_Ask_2014.01.14_2026.07.17.csv"
+  },
+  "sha256": {
+    "bid": "774f209c14c61bf38611a579b2b9e67fd6b7b19b25dd91746a8edf05558cb719",
+    "ask": "e713e37e919eb52c7ba19c3f5b0f5a809638aef1bb6e0e072ac07c633dccd598"
+  },
+  "pair": "EURUSD",
+  "price_side": "mid",
+  "spread_point": 1e-05,
+  "spread_units": "integer points of 1e-05 price units (measured bid/ask gap)",
+  "provider": "dukascopy",
+  "clock": "UTC (verified by session-boundary check; store broker time is Etc/UTC)",
+  "volume_units": "dukascopy native float in real_volume; tick_volume is 0 (not available)",
+  "exclusions_applied": [
+    {
+      "start": "2024-10-09 23:00",
+      "end": "2024-10-11 00:00",
+      "reason": "Dukascopy archive defect: 213 minutes have open/close outside [low, high] (one has high < low). Three signals agree the whole window is stale-tick junk rather than scattered noise \u2014 zero-volume minutes run 1.91% inside against a 0.24% baseline (8x); 155 of the export's 156 ask<bid minutes fall in it, leaving 1 outside; and a fresh re-download of the span is byte-identical (max OHLC diff 0.0 over 2,870 common minutes), so the corruption is upstream and re-pulling does not help. Drops 1,492 of 4,653,561 M1 rows (0.032%), inside the validation split. Evidence in data/reference/.",
+      "rows_dropped": 1492
+    },
+    {
+      "start": "2024-12-01 22:00",
+      "end": "2024-12-07",
+      "reason": "Dukascopy archive outage: the feed published nothing but a frozen last price for an entire trading week. 7,195 of the 7,200 minutes are flat-OHLC AND zero-volume (10 distinct prices in five days) and drop_closure_bars already removes them correctly \u2014 the reason to exclude is the RESIDUE. Five stray live minutes survive (one per day, e.g. Tue 19:30, Wed 04:01), and at D1 each becomes a daily candle built from a single minute: a bar a strategy cannot distinguish from a real day's trading, which is what invariant 8 exists to prevent. Starts at the Sunday 22:00 REOPEN, not Monday 00:00, and that costs 119 genuinely live minutes deliberately: the W1 bin is Sunday-anchored, so ending the window at Monday left one weekly bar built from that Sunday evening alone \u2014 119 source minutes against a store median of 7,183 and a 5th percentile of 7,084 (gold's thinnest week is 5,279, so this is not a holiday shape). Two hours presented as a week is the same defect as one minute presented as a day, one timeframe up. With the reopen included the bin has no source minutes and correctly yields NO bar. Gold is unaffected over the same window (1,380 minutes/day), so this is EURUSD-specific, not a provider-wide outage.",
+      "rows_dropped": 124
+    }
+  ],
+  "point_derived": {
+    "bid": 1e-05,
+    "ask": 1e-05
+  },
+  "timeframe": "D1NY",
+  "derived_from": "M1.parquet",
+  "source_m1_sha256": "0a534f495f862d76bb8ef332423436796c821ebd37ae9193c2d52e7abdb4c11c",
+  "source_m1_rows": 4651945,
+  "resample_rule": "session:America/New_York@17:00",
+  "anchor_policy": {
+    "zone": "America/New_York",
+    "local_hour": 17,
+    "labelling": "open-labelled; the label IS the bin open, in tz-naive broker time",
+    "session_date_column": "the TRADING DAY the bin belongs to (label local + 1 day)",
+    "utc_hours": "22:00 under US standard time, 21:00 under US daylight time",
+    "sunday_bars": "the bin covering Monday's session OPENS Sunday 17:00 local, so labels run Sun-Thu. There is no Sunday sliver bar and no merge rule: at this boundary the weekly reopen lands on the bin edge in both seasons.",
+    "dst": "binned in naive local wall time, then re-localized. No trading week is split by a transition (US clocks change 02:00 local Sunday, the week opens 17:00 local the same day), so every bin is exactly 24h."
+  },
+  "bars": 3248,
+  "start": "2014-01-13 22:00:00",
+  "end": "2026-07-15 21:00:00",
+  "incomplete_tail_bars_dropped": 1,
+  "exclusion_bars_dropped": 1,
+  "density": {
+    "warn_below": 0.5,
+    "abort_below": 0.02,
+    "slot_medians": {
+      "0:0": 1438.0,
+      "1:0": 1438.0,
+      "2:0": 1438.0,
+      "3:0": 1438.0,
+      "6:0": 1437.0
+    },
+    "bars_below_warn": 9,
+    "min_ratio": 0.14255910987482615
+  },
+  "session_anchor": {
+    "definition": "weeks delimited by weekend gaps in the M1 data; open = first minute - the bin it falls in; close = that bin's end - (last minute + 1min); minutes",
+    "abort_close_median_minutes": 2.0,
+    "abort_open_spread_minutes": 2.0,
+    "weeks_measured": 652,
+    "weeks_skipped_incomplete": 0,
+    "overall": {
+      "weeks": 652,
+      "open_median": 0.0,
+      "open_max": 120.0,
+      "close_median": 0.0,
+      "close_p99": 0.0,
+      "close_max": 1259.0
+    },
+    "by_regime": {
+      "UTC-04:00": {
+        "weeks": 427,
+        "open_median": 0.0,
+        "open_max": 6.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 1259.0
+      },
+      "UTC-05:00": {
+        "weeks": 225,
+        "open_median": 0.0,
+        "open_max": 120.0,
+        "close_median": 0.0,
+        "close_p99": 0.7599999999999909,
+        "close_max": 840.0
+      }
+    },
+    "by_year": {
+      "2014": {
+        "weeks": 51,
+        "open_median": 0.0,
+        "open_max": 120.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2015": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 2.0,
+        "close_median": 0.0,
+        "close_p99": 411.60000000000167,
+        "close_max": 840.0
+      },
+      "2016": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 4.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2017": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 60.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2018": {
+        "weeks": 53,
+        "open_median": 0.0,
+        "open_max": 2.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2019": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 5.0,
+        "close_median": 0.0,
+        "close_p99": 0.490000000000002,
+        "close_max": 1.0
+      },
+      "2020": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 6.0,
+        "close_median": 0.0,
+        "close_p99": 412.11000000000166,
+        "close_max": 840.0
+      },
+      "2021": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 6.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2022": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 4.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2023": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 60.0,
+        "close_median": 0.0,
+        "close_p99": 0.490000000000002,
+        "close_max": 1.0
+      },
+      "2024": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 4.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2025": {
+        "weeks": 52,
+        "open_median": 0.0,
+        "open_max": 4.0,
+        "close_median": 0.0,
+        "close_p99": 0.0,
+        "close_max": 0.0
+      },
+      "2026": {
+        "weeks": 28,
+        "open_median": 0.0,
+        "open_max": 4.0,
+        "close_median": 0.0,
+        "close_p99": 919.0700000000006,
+        "close_max": 1259.0
+      }
+    },
+    "open_offset_cells": {
+      "UTC-04:00|2014": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2015": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2016": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2017": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2018": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2019": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2020": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2021": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2022": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2023": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2024": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2025": {
+        "weeks": 34,
+        "open_median": 0.0
+      },
+      "UTC-04:00|2026": {
+        "weeks": 19,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2014": {
+        "weeks": 17,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2015": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2016": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2017": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2018": {
+        "weeks": 19,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2019": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2020": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2021": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2022": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2023": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2024": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2025": {
+        "weeks": 18,
+        "open_median": 0.0
+      },
+      "UTC-05:00|2026": {
+        "weeks": 9,
+        "open_median": 0.0
+      }
+    },
+    "open_offset_cells_below_min_weeks": 0,
+    "open_offset_spread_minutes": 0.0,
+    "bins_per_week": {
+      "4": 12,
+      "5": 640
+    },
+    "non_trading_session_dates": 0,
+    "weekly_open_offset_minutes": 0.0
+  },
+  "split_populations": {
+    "train": 2073,
+    "validation": 775,
+    "holdout": 400
+  },
+  "warnings": [
+    "D1NY: dropped bar 2024-10-09 21:00:00 \u2014 a declared exclusion left it at 8.2% of its slot median",
+    "D1NY: 9 bars below 50% of their slot median (expected on holidays) \u2014 2014-12-24=38.7%, 2015-12-24=35.3%, 2017-12-24=36.5%, 2018-12-24=40.2%, 2019-12-24=36.0%, 2020-12-24=37.3%, 2023-12-24=23.3%, 2024-12-24=19.3%, +1 more",
+    "D1NY: 6 of 652 week(s) sit more than 10 min from their own regime's median edge (expected on holidays and a truncated first week) \u2014 2014-01-13(open 120/close 0), 2015-12-20(open 0/close 840), 2017-12-24(open 60/close 0), 2020-12-20(open 0/close 840), 2023-12-24(open 60/close 0), 2026-07-12(open 0/close 1259)",
+    "D1NY: non-weekend gap: 2014-12-30 22:00:00 -> 2015-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2018-12-30 22:00:00 -> 2019-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2019-12-30 22:00:00 -> 2020-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2024-10-08 21:00:00 -> 2024-10-10 21:00:00",
+    "D1NY: non-weekend gap: 2024-12-30 22:00:00 -> 2025-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2025-12-30 22:00:00 -> 2026-01-01 22:00:00"
+  ],
+  "built_at": "2026-08-19T22:01:42.890487"
+}

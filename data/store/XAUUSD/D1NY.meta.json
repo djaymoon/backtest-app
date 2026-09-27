@@ -1,0 +1,326 @@
+{
+  "source": {
+    "bid": "XAUUSD_1 Min_Bid_2014.01.14_2026.07.17.csv",
+    "ask": "XAUUSD_1 Min_Ask_2014.01.14_2026.07.17.csv"
+  },
+  "sha256": {
+    "bid": "1206794a502feb482b1f204f6b15f860fa28a21bb67a19d29454d1979cbf878d",
+    "ask": "924463799ad61faeda17751f4c3790be55ad8a248c6a3eb4ae86fe6c619fd0fb"
+  },
+  "pair": "XAUUSD",
+  "price_side": "mid",
+  "spread_point": 0.001,
+  "spread_units": "integer points of 0.001 price units (measured bid/ask gap)",
+  "provider": "dukascopy",
+  "clock": "UTC (verified by session-boundary check; store broker time is Etc/UTC)",
+  "volume_units": "dukascopy native float in real_volume; tick_volume is 0 (not available)",
+  "exclusions_applied": [],
+  "point_derived": {
+    "bid": 0.001,
+    "ask": 0.001
+  },
+  "timeframe": "D1NY",
+  "derived_from": "M1.parquet",
+  "source_m1_sha256": "b4e22009aab5b1a029457992bfa087734fca7f9cabdd402be0e821d367fc00c9",
+  "source_m1_rows": 4427203,
+  "resample_rule": "session:America/New_York@17:00",
+  "anchor_policy": {
+    "zone": "America/New_York",
+    "local_hour": 17,
+    "labelling": "open-labelled; the label IS the bin open, in tz-naive broker time",
+    "session_date_column": "the TRADING DAY the bin belongs to (label local + 1 day)",
+    "utc_hours": "22:00 under US standard time, 21:00 under US daylight time",
+    "sunday_bars": "the bin covering Monday's session OPENS Sunday 17:00 local, so labels run Sun-Thu. There is no Sunday sliver bar and no merge rule: at this boundary the weekly reopen lands on the bin edge in both seasons.",
+    "dst": "binned in naive local wall time, then re-localized. No trading week is split by a transition (US clocks change 02:00 local Sunday, the week opens 17:00 local the same day), so every bin is exactly 24h."
+  },
+  "bars": 3227,
+  "start": "2014-01-13 22:00:00",
+  "end": "2026-07-15 21:00:00",
+  "incomplete_tail_bars_dropped": 1,
+  "exclusion_bars_dropped": 0,
+  "density": {
+    "warn_below": 0.5,
+    "abort_below": 0.02,
+    "slot_medians": {
+      "0:0": 1380.0,
+      "1:0": 1380.0,
+      "2:0": 1380.0,
+      "3:0": 1380.0,
+      "6:0": 1380.0
+    },
+    "bars_below_warn": 0,
+    "min_ratio": 0.7811594202898551
+  },
+  "session_anchor": {
+    "definition": "weeks delimited by weekend gaps in the M1 data; open = first minute - the bin it falls in; close = that bin's end - (last minute + 1min); minutes",
+    "abort_close_median_minutes": 2.0,
+    "abort_open_spread_minutes": 2.0,
+    "weeks_measured": 653,
+    "weeks_skipped_incomplete": 0,
+    "overall": {
+      "weeks": 653,
+      "open_median": 60.0,
+      "open_max": 300.0,
+      "close_median": 0.0,
+      "close_p99": 239.0,
+      "close_max": 1259.0
+    },
+    "by_regime": {
+      "UTC-04:00": {
+        "weeks": 427,
+        "open_median": 60.0,
+        "open_max": 300.0,
+        "close_median": 0.0,
+        "close_p99": 239.74,
+        "close_max": 1259.0
+      },
+      "UTC-05:00": {
+        "weeks": 226,
+        "open_median": 60.0,
+        "open_max": 120.0,
+        "close_median": 0.0,
+        "close_p99": 196.0,
+        "close_max": 256.0
+      }
+    },
+    "by_year": {
+      "2014": {
+        "weeks": 51,
+        "open_median": 60.0,
+        "open_max": 300.0,
+        "close_median": 0.0,
+        "close_p99": 217.0,
+        "close_max": 239.0
+      },
+      "2015": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 120.0,
+        "close_median": 0.0,
+        "close_p99": 223.70000000000005,
+        "close_max": 239.0
+      },
+      "2016": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 60.0,
+        "close_median": 0.0,
+        "close_p99": 96.06000000000039,
+        "close_max": 195.0
+      },
+      "2017": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 120.0,
+        "close_median": 0.0,
+        "close_p99": 96.57000000000039,
+        "close_max": 195.0
+      },
+      "2018": {
+        "weeks": 53,
+        "open_median": 60.0,
+        "open_max": 60.0,
+        "close_median": 1.0,
+        "close_p99": 94.1199999999994,
+        "close_max": 195.0
+      },
+      "2019": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 60.0,
+        "close_median": 0.0,
+        "close_p99": 86.28000000000034,
+        "close_max": 174.0
+      },
+      "2020": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 61.0,
+        "close_median": 0.0,
+        "close_p99": 217.0500000000001,
+        "close_max": 240.0
+      },
+      "2021": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 60.0,
+        "close_median": 0.0,
+        "close_p99": 96.55000000000038,
+        "close_max": 196.0
+      },
+      "2022": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 63.0,
+        "close_median": 0.0,
+        "close_p99": 96.55000000000038,
+        "close_max": 196.0
+      },
+      "2023": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 60.0,
+        "close_median": 0.0,
+        "close_p99": 125.9500000000005,
+        "close_max": 256.0
+      },
+      "2024": {
+        "weeks": 53,
+        "open_median": 60.0,
+        "open_max": 61.0,
+        "close_median": 0.0,
+        "close_p99": 65.79999999999959,
+        "close_max": 136.0
+      },
+      "2025": {
+        "weeks": 52,
+        "open_median": 60.0,
+        "open_max": 65.0,
+        "close_median": 0.0,
+        "close_p99": 187.45000000000022,
+        "close_max": 241.0
+      },
+      "2026": {
+        "weeks": 28,
+        "open_median": 60.0,
+        "open_max": 66.0,
+        "close_median": 0.0,
+        "close_p99": 984.1400000000004,
+        "close_max": 1259.0
+      }
+    },
+    "open_offset_cells": {
+      "UTC-04:00|2014": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2015": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2016": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2017": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2018": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2019": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2020": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2021": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2022": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2023": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2024": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2025": {
+        "weeks": 34,
+        "open_median": 60.0
+      },
+      "UTC-04:00|2026": {
+        "weeks": 19,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2014": {
+        "weeks": 17,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2015": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2016": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2017": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2018": {
+        "weeks": 19,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2019": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2020": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2021": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2022": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2023": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2024": {
+        "weeks": 19,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2025": {
+        "weeks": 18,
+        "open_median": 60.0
+      },
+      "UTC-05:00|2026": {
+        "weeks": 9,
+        "open_median": 60.0
+      }
+    },
+    "open_offset_cells_below_min_weeks": 0,
+    "open_offset_spread_minutes": 0.0,
+    "bins_per_week": {
+      "4": 38,
+      "5": 615
+    },
+    "non_trading_session_dates": 0,
+    "weekly_open_offset_minutes": 60.0
+  },
+  "split_populations": {
+    "train": 2056,
+    "validation": 774,
+    "holdout": 397
+  },
+  "warnings": [
+    "D1NY: 30 of 653 week(s) sit more than 10 min from their own regime's median edge (expected on holidays and a truncated first week) \u2014 2014-01-13(open 120/close 0), 2014-03-09(open 130/close 0), 2014-03-16(open 120/close 0), 2014-03-30(open 120/close 0), 2014-04-13(open 120/close 0), 2014-06-29(open 60/close 239), +24 more",
+    "D1NY: non-weekend gap: 2014-12-23 22:00:00 -> 2014-12-25 22:00:00",
+    "D1NY: non-weekend gap: 2014-12-30 22:00:00 -> 2015-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2018-12-23 22:00:00 -> 2018-12-25 22:00:00",
+    "D1NY: non-weekend gap: 2018-12-30 22:00:00 -> 2019-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2019-12-23 22:00:00 -> 2019-12-25 22:00:00",
+    "D1NY: non-weekend gap: 2019-12-30 22:00:00 -> 2020-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2024-12-23 22:00:00 -> 2024-12-25 22:00:00",
+    "D1NY: non-weekend gap: 2024-12-30 22:00:00 -> 2025-01-01 22:00:00",
+    "D1NY: non-weekend gap: 2025-12-23 22:00:00 -> 2025-12-25 22:00:00",
+    "D1NY: non-weekend gap: 2025-12-30 22:00:00 -> 2026-01-01 22:00:00"
+  ],
+  "built_at": "2026-08-19T22:01:49.426919"
+}
