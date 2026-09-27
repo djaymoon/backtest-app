@@ -1,6 +1,6 @@
 # Backtest Lab — Project Context
 
-**Last updated: 2026-08-09**
+**Last updated: 2026-09-27**
 
 The living record of this project: what was decided, what exists, and what is
 next. Copy this whole file into the Claude chat project to re-sync it.
@@ -366,17 +366,17 @@ construction — in that order.
 
 ---
 
-## Part 5 — Current repository state (verified 2026-08-07)
+## Part 5 — Current repository state (verified 2026-08-19)
 
 | Layer | Path | Status |
 |---|---|---|
-| Data | `btlab/data/` | ✅ two providers (MT5 `importer.py`, Dukascopy `dukascopy.py`) → canonical parquet, `resample.py` for M1→higher TFs, validation/quarantine, split-aware `loader.py` (the only data API), `btlab/instruments.py` for per-instrument quote conventions |
+| Data | `btlab/data/` | ✅ two providers (MT5 `importer.py`, Dukascopy `dukascopy.py`) → canonical parquet, `resample.py` for M1→higher TFs, validation/quarantine, split-aware `loader.py` (the only data API), `btlab/instruments.py` for per-instrument quote conventions. **New 2026-08-19:** `session_store.py` builds `D1NY` (17:00→17:00 America/New_York, DST-aware) as a SECOND daily grid beside `D1` — EURUSD 3,248 bars, XAUUSD 3,227, both from the store's M1 so `D1` is provably untouched; `fixtures.py` makes `load_fixture()` real |
 | Macro | `btlab/macro/` | ✅ importer + 2 providers + canonical store + split-aware loader + `positioning.py` (shared read side) + `verify.py` (7 checks) |
 | Engine | `btlab/engine/` | ✅ event loop, multi-TF feed, macro feed, broker (fills/SL/TP/MAE/MFE), cash cost model, metrics, registry |
 | Results | `btlab/results/` | ✅ `runs.sqlite` (full metadata incl. `macro_spec`) + per-run trades/equity parquet; `runner.py` is the only writer |
 | Strategies | `strategies/` | ⚠️ only `ma_cross` (the engine self-test — not a trading idea) |
 | Dashboard | `dashboard/` | ✅ NiceGUI native window, 5 core pages + strategy plugin pages, "Paper Terminal" theme |
-| Concepts | `btlab/concepts/` | 🚫 blocked — waiting on `docs/definitions.md` |
+| Concepts | `btlab/concepts/` | 🚫 still unbuilt — but no longer blocked on the DOCUMENT: six D1NY terms (swing point, inside bar, outside bar, sandwich, umbrella, liquidity pool) were drafted 2026-08-19 and sit at the author's review gate with six `[BRIEF SILENT]` questions. Nothing may be implemented from a draft, and the gate is deliberate — the blind fixtures are marked against this text and record its git sha |
 
 **Tests:** ✅ **429 passed** (`python -m pytest tests -q`). Was 127 eight
 syncs ago; `test_resample.py` and `test_dukascopy.py` took it to 165, the macro
@@ -485,11 +485,15 @@ real render/exception coverage, not an HTTP-200 check.
     declares via `macro_kinds` exactly as it declares scopes. CFTC FX contracts
     are USD-quoted, so scope `GBP` + kind `cot` *is* GBPUSD positioning.
     `DXY`/`SPX`/`NDX` are separate scopes, not folded into `USD`.
-- **Runs:** 6 sample `ma_cross` smoke runs (XAUUSDm, XAUUSD, EURUSD — two each),
-  all reproducible from `config/runs/smoke.yaml` and `smoke_eurusd.yaml`. None is
-  a trading idea; they prove the pipeline. **All six are flagged `bankrupt`** —
-  see the note under Costs. XAUUSD had no run config at all until 2026-08-08,
-  which quietly broke the rule that makes `results/` safe to gitignore.
+- **Runs:** 6 sample `ma_cross` runs, verified against `runs.sqlite` on
+  2026-08-16 — **XAUUSDm ×2 and XAUUSD ×2** from `config/runs/smoke.yaml`, plus
+  **XAUUSD ×2** from `smoke_warmup.yaml` (one cold, one `warmup=400D`).
+  **There is no EURUSD run**: `smoke_eurusd.yaml` exists but has not been run
+  since the 2026-08-09 split redraw, so the pair has never been rendered in the
+  dashboard either. All six are `mode=train` and all six are flagged
+  `bankrupt` — see the note under Costs. None is a trading idea; they prove the
+  pipeline. XAUUSD had no run config at all until 2026-08-08, which quietly broke
+  the rule that makes `results/` safe to gitignore.
 - ⚠️ **Every run so far goes bust, and that is a modelling gap, not a bug.**
   `ma_cross` sizes at a fixed 1.0 lot — 100,000 EUR or 100 oz against a $10,000
   account, i.e. ~10-20× leverage — and `Broker` has no margin model or equity
@@ -625,17 +629,16 @@ real render/exception coverage, not an HTTP-200 check.
 - ⚖️ Known accepted limitation: spread is one crossing charged at the **entry**
   bar's spread, so a trade entered calm and stopped out in a news spike pays the
   calm spread. Splitting entry/exit is more honest but rewrites every result.
-- 📅 **Splits — decided 2026-08-08, to be implemented next session.** Moving to
-  a SPLICED train set: train `[2014-01-01, 2017-01-01) ∪ [2022-01-01, 2025-01-01)`,
-  validation `[2017-01-01, 2022-01-01)`, holdout `[2025-01-01, …)`. Verified to
-  partition cleanly — every bar covered exactly once, no gaps, no overlap — at
-  47.6% / 40.0% / 12.3%, with the two train blocks balanced (EURUSD D1 927 and
-  931). Implementation is **one run per contiguous block, trades pooled**: the
-  engine never meets a seam. A spliced frame would hold an open position across
-  a five-year gap (charging ~1,826 days of swap) and blend indicators across the
-  discontinuity — both silent. Methodological cost to hold in mind: the training
-  set sits *after* the evaluation window, so knowledge of 2022-24 is a leak no
-  code can guard, and the holdout becomes the only genuinely clean read.
+- ✅ **Splits — settled 2026-08-09.** The SPLICED train set proposed on
+  2026-08-08 (train `[2014,2017) ∪ [2022,2025)`, validation 2017-21) was designed
+  in full and then **rejected**; what shipped is chronological — train < 2022,
+  validation 2022-24, holdout 2025+ (`config/splits.yaml`). The decisive
+  objection: two disjoint windows cannot be handed to the engine as one series,
+  because `rollovers_between()` derives swap from wall-clock timestamps and a
+  position spanning a five-year seam is charged five years of it. Full reasoning
+  in the 2026-08-09 logbook entry and in `config/splits.yaml` itself. See the
+  "Splits" bullet above for the shipped definition; this item is kept only so
+  the rejected design is not re-proposed.
 - 📉 **Per-instrument parameter bounds are missing.** `ma_cross`'s `sl_distance`
   is in price units with one global bound; `min: 0.1` was a sane gold floor and
   a 1000-pip EURUSD stop. Widened to `0.0001` on 2026-08-08 so EURUSD is
@@ -689,6 +692,33 @@ real render/exception coverage, not an HTTP-200 check.
 7. **One timezone bridge** — `btlab/macro/loader.py`, nowhere else. (Dukascopy
    stamps genuine UTC, which *coincides* with broker time, so that provider
    converts nothing — but it verifies the coincidence on every import.)
+   **One sanctioned extension, 2026-08-19.** `resample.py: session_bin_labels()`
+   converts to America/New_York to compute the `D1NY` bin edge, and
+   `session_store.py` reads a UTC offset per bin to name the DST regime for its
+   anchor check. This is a second DST rule in the data layer, so it is written
+   down rather than left to be discovered. It does not weaken the invariant: it
+   is a pure function of candle timestamps with no macro data near it, it stores
+   NO tz-aware timestamp (labels are tz-naive broker time like every other
+   store, and `session_date` is a tz-naive midnight), and it is the only place
+   in `btlab/data/` permitted to name a timezone. The macro bridge remains the
+   only place the two clocks MEET. A third such site is the moment to build a
+   shared helper rather than add a third.
+9b. **A session-anchored store must prove its anchor, and the obvious
+   assertions do not.** "Labels sit at 21:00/22:00 UTC" and "bins are 24 hours"
+   are tautologies of the binning. `check_session_anchor()` measures the
+   empirical claim — a trading week opens on a bin edge and closes on one — with
+   weeks delimited by the DATA's own weekend gaps, never by bin labels (a
+   label-based delimiter lets a sliver own the week edge and reads 0.0 for a
+   wrong anchor). Four checks, all aborting: the week-CLOSE offset per DST
+   regime (absolute, non-tunable, the primary proof); every bar's `session_date`
+   must be a trading day (the sliver test); the week-OPEN offset must be
+   CONSTANT across the (DST regime × year) cross-product — its LEVEL is
+   instrument structure, since spot gold legitimately reopens 18:00 New York on
+   its daily maintenance break, but a level that MOVES is a grid on the wrong
+   clock; and no week may hold more bins than the modal count. Measured: every
+   anchor from 15:00 to 21:00 NY and a fixed 21:00Z grid abort on both
+   instruments; 17:00 passes on both. No per-instrument constant anywhere.
+
 8. **Derived candles never invent data, AND are dense enough to be what they
    claim** — resampling may only aggregate: no forward-fill, no partial final
    bar, and a grid anchored to a fixed epoch so a longer re-import cannot
@@ -706,10 +736,19 @@ real render/exception coverage, not an HTTP-200 check.
 
 ## Part 6 — What's next
 
+**Read `context/2026-09-27-scope-and-edge-audit.md` first** (the rubric audit: three live defects, a per-module KEEP/FINISH/CUT/DEFER scorecard, and a suggested order), then `context/2026-08-16-pre-strategy-audit.md`. It is the standing
+list of loose ends between here and the first real strategy, verified against the
+repo rather than against this document. Four blockers in it are worth naming
+here: ~~a run config with `mode: display` silently backtests the **holdout**~~ (**fixed 2026-08-19** — `run_batch` and `run_one` both reject any mode outside `BACKTEST_MODES`);
+`on_bar` is never called on warmup bars, so `warmup:` primes nothing for a
+strategy that accumulates state; every recorded run is bankrupt, so no drawdown
+threshold is writable yet; and `btlab/engine/metrics.py` — the module every kill
+criterion is enforced by — has no test coverage at all.
+
 **The immediate next phase is a COT regime system** — direction given
 2026-08-05: *commercial net, roughly 6-week change*. Not yet designed (measure,
 lookback, scoring, and how a strategy consumes it are all open). The 2026-08-05
-session was the readiness work for it: the COT data is now causal, and
+session was the readiness work for it — **but the COT data is NOT yet fully causal** (found 2026-09-27: CFTC publishes MONDAY in federal-holiday weeks, 38 weeks at 72 h early, and the Feb 2023 ION postponement is missing from the overrides, 14–21 days early; ~290 rows across 7 scopes, see `context/2026-09-27-scope-and-edge-audit.md` §0.1) — and
 `btlab/macro/positioning.py` is the accessor a regime layer would build on.
 
 **Decide before the second strategy exists, not after:** price-unit strategy

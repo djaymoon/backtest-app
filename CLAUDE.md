@@ -63,7 +63,7 @@ DATA + SIGNALS ─┬─> ALPHA FORECASTS ─┬─> PORTFOLIO    ─> IMPLEMENT
 
 | Stage | In this repo | Status |
 |---|---|---|
-| **Data + signals** | `btlab/data/` (candles), `btlab/macro/` (macro events), `btlab/concepts/` (price-structure terms) | data + macro **built**; concepts **blocked** on `docs/definitions.md`. Universe = pairs/TFs in `data/store/` bounded by `config/splits.yaml` |
+| **Data + signals** | `btlab/data/` (candles), `btlab/macro/` (macro events), `btlab/concepts/` (price-structure terms) | data + macro **built**; concepts **still unbuilt**, but no longer blocked on the document: six D1NY terms are DRAFTED in `docs/definitions.md` (2026-08-19) and sit at a review gate with six `[BRIEF SILENT]` questions for the author. Universe = pairs/TFs in `data/store/` bounded by `config/splits.yaml` |
 | **Alpha forecasts** | `strategies/<name>/` | **partial** — strategies emit binary entry signals, not scored/volatility-scaled alphas. There is no `α = volatility × skill × score` layer, and no notion of one strategy being one factor among several |
 | **Risk model** | — | **not built**. Risk today is per-trade only (a mandatory stop on `EntrySignal`). No factor exposures, no covariance, no common-vs-specific decomposition |
 | **Portfolio construction** | `btlab/engine/broker.py` | **not built**. The broker holds ONE position, one pair, fixed size. No sizing optimizer, no multi-asset allocation, no turnover or exposure limits |
@@ -95,6 +95,21 @@ python -m btlab.data.dukascopy --pair XAUUSD          # or --pair EURUSD
 python -m btlab.data.dukascopy --allow-single-sided   # accept that bias deliberately
 python -m btlab.data.dukascopy --allow-thin-bars      # accept degenerate derived bars
 python tools/data_quality_audit.py                    # regenerate docs/data_quality.md
+
+# session-anchored daily stores (D1NY: 17:00->17:00 America/New_York, DST-aware).
+# Built from the STORE's M1, never the raw CSVs — so it cannot rewrite D1, and a
+# rebuild is bit-for-bit reproducible. A raw re-import does NOT refresh it; the
+# meta records source_m1_sha256 and load_candles warns when they diverge.
+python -m btlab.data.session_store --pair EURUSD
+python -m btlab.data.session_store --pair XAUUSD --dry-run   # report, write nothing
+
+# dump a daily slice as CSV for HAND-MARKING (writes nothing into the repo).
+# session_date is the FIRST column on purpose: the label is a day earlier, and
+# marking is done in trading-day terms. --truncate-at is a blindness tool, not a
+# convenience: it cuts the file at C3 so C1-C3 can be marked with C4 physically
+# absent, which is what makes "I marked this before I saw C4" a record.
+python tools/dump_d1_fixture.py --pair EURUSD --tf D1NY --start 2019-03-04 --end 2019-03-16
+python tools/dump_d1_fixture.py --pair EURUSD --truncate-at 2019-03-06 --out week.csv
 # data/reference/ holds evidence and calibration files ONLY, and is swept by
 # neither importer. Anything left in data/raw/ gets imported — an Exness daily
 # export kept "just as a spread reference" matches the MT5 importer's filename
@@ -151,6 +166,31 @@ written to disk; the engine never needs the dashboard.
     what stops the next import's corruption becoming silent loss. Same bargain
     as `cot_release_overrides`. Two entries today, both EURUSD, both upstream
     (one re-download came back byte-identical).
+  - `session_store.py` — the SECOND daily grid, `D1NY`, binned 17:00→17:00
+    America/New_York. A sibling of `D1`, never a replacement: `D1` keeps its
+    midnight meaning and its bytes are never touched. Reads `data/store/{PAIR}/
+    M1.parquet`, not the raw exports, which is what makes "D1 is byte-identical"
+    a fact rather than a claim about pipeline determinism. Bins in NAIVE LOCAL
+    wall time then re-localizes — absolute-time arithmetic is wrong on a
+    transition day, which is only 23 absolute hours long. `D1NY` is deliberately
+    absent from `DERIVABLE`, so `import_dukascopy` cannot emit it.
+    `check_session_anchor()` is its guard — see invariant 10.
+  - `fixtures.py` — hand-marked fixtures (`load_fixture`). Bars are COPIED, not
+    referenced by date range, so a re-import cannot change what a fixture means;
+    `meta.json` records the source store's sha256 (divergence WARNS, never
+    raises — the copy is still valid) and the **git sha of `docs/definitions.md`
+    at marking time**, which is the evidence that a mark predates any result.
+    Two sets, never merged and never addressable by a bare name: `blind/`
+    (train only, proves the rule is mechanical) and `worked_examples/`
+    (validation, the source's own marks — `meta.json` MUST carry
+    `burned_region: true` or the loader refuses, because each is a withdrawal
+    from validation's one-shot budget). `tools/dump_d1_fixture.py` is the input
+    side: it emits the CSV a mark is made FROM, leads with `session_date`, and
+    `--truncate-at` withholds every later trading day so C1-C3 can be marked
+    with C4 absent from the file. It rounds to the instrument's half-point,
+    which is lossless (measured: every stored price is within 2.2e-16 of that
+    grid) and which makes an exact TIE visible instead of hiding it behind
+    float noise — ties being what the strict/inclusive rules turn on.
   - `resample.py` — M1 → higher TF. Open-labelled bars on a fixed epoch-anchored
     grid, no forward-fill (an empty period yields NO bar), and the incomplete final
     bar is always dropped. `spread` aggregates with `first`, not `max`: the engine
@@ -221,8 +261,12 @@ written to disk; the engine never needs the dashboard.
   `observed_tick_size` is reported but never enforced — NQ ticks 0.25 on a
   2-decimal quote, so tick ≠ point is a fact about futures, not a fault.
 - **`btlab/concepts/`** — key-term dictionary (FVG/zones/structure). NOT BUILT YET:
-  blocked until the user writes definitions in `docs/definitions.md` (the format
-  spec is in that file). Each term gets one implementation + a hand-checked fixture
+  blocked on `docs/definitions.md`, which now holds six DRAFTED D1NY terms
+  (swing point, inside bar, outside bar, sandwich, umbrella, liquidity pool)
+  awaiting the author's review — nothing may be implemented from a draft, and
+  the review gate is deliberate: the blind fixtures are marked against this text
+  and record its git sha, so implementing first would destroy the ordering that
+  makes the marks evidence (the format spec is in that file). Each term gets one implementation + a hand-checked fixture
   test; strategies import terms, never re-implement them.
 
 ## Invariants (do not weaken these)
@@ -357,14 +401,146 @@ written to disk; the engine never needs the dashboard.
 7. **One timezone bridge**: candles are tz-naive broker time, macro is tz-aware
    UTC, and `btlab/macro/loader.py` is the ONLY place they meet. Never convert
    anywhere else, and never compare a `*_ts_utc` column to a candle timestamp.
+   **ONE SANCTIONED EXTENSION, added 2026-08-19 and deliberately narrow.**
+   `btlab/data/resample.py: session_bin_labels()` converts to
+   America/New_York to compute the `D1NY` bin edge, and `session_store.py`
+   reads a UTC offset per bin to name the DST regime for its anchor check. This
+   is a SECOND DST rule in the data layer, so it is written down rather than
+   left to be discovered. Why it does not weaken the invariant: it is a pure
+   function of the candle timestamps with no macro data anywhere near it; it
+   stores NO tz-aware timestamp — the labels it returns are tz-naive broker time
+   like every other store, and `session_date` is a tz-naive midnight; and it is
+   the only place in `btlab/data/` permitted to name a timezone. The macro
+   bridge is still the only place the two clocks MEET. If a third such site
+   appears, that is the moment to build a shared helper rather than add a
+   third.
    `config/macro.yaml: broker_timezone` is currently `Etc/UTC` — verified, not
    assumed (the D1 store has a Sunday bar most weeks, which only happens at
    UTC+0; and `python -m btlab.macro.verify` puts 99.9% of US releases on their
    exact expected New York wall-clock time across every DST boundary). If it is
    ever wrong, nothing raises — every event just lands on the wrong candle.
 
+10. **A session-anchored store must prove its anchor, and the obvious
+   assertions do not.** "Labels sit at 21:00/22:00 UTC" and "every bin is 24
+   hours" are tautologies of flooring to a local 17:00 grid GIVEN A SAFE ANCHOR
+   HOUR — they hold for a wrong anchor exactly as well as a right one. What the
+   anchor actually claims is that a trading week OPENS on a bin edge and CLOSES
+   on one; a 24h grid pinned at both ends of a week has its phase fixed mod 24h,
+   so every intraweek edge follows. That is why weekly-edge checking suffices
+   even though EURUSD never stops trading at 17:00 mid-week.
+
+   **Weeks are delimited by the M1 data's own weekend gaps (a gap spanning a
+   Saturday), never by bin labels.** A label-based delimiter is wrong twice, and
+   both errors ZERO the signal: a spilled leading sliver is SATURDAY-labelled so
+   it attaches to the previous week and its bin end coincides with the next
+   week's open (close offset reads 0.0), and a missing Sunday-labelled bin
+   MERGES two weeks so that boundary is never measured. Measured before the fix:
+   an 18:00 anchor read 0/0 in both regimes on EURUSD, and the merged groups
+   were EURUSD 2×9 bins and XAUUSD 4×13 bins — every one a Christmas/New Year
+   boundary, i.e. the boundaries most likely to expose a fault.
+
+   Four checks. Coverage is measured against deliberately wrong anchors, not
+   asserted — every anchor from 15:00 to 21:00 NY, and a fixed 21:00Z grid,
+   aborts on both instruments while 17:00 passes on both:
+   - **CLOSE offset per DST regime — ABORTS.** The primary proof and the only
+     one needing no instrument-specific input. Per regime because a seasonal
+     fault is invisible pooled: EDT weeks outnumber EST 427:225 on EURUSD, so a
+     pooled median over a winter-only fault reads 0.0. Measured 0.0 in both
+     regimes on both instruments; the fixed-21Z grid reads **1380**.
+   - **The SLIVER test — ABORTS.** Every bar's `session_date` must be a trading
+     day. Complementary, not redundant, and needs no threshold. It has its own
+     blind spot: an anchor landing inside a venue's daily break spills nothing,
+     so gold at 18:00 produces ZERO slivers where EURUSD produces 647. **The
+     density guard cannot see a sliver either** — it forms its OWN
+     `(dayofweek, hour)` slot, so its slot median IS its own length and it
+     scores 100%.
+   - **OPEN offset — CONSTANCY, never level.** The LEVEL is instrument
+     structure and must not abort: spot gold legitimately reopens 18:00 New York
+     against EURUSD's 17:00 (its daily maintenance break — 0% of minutes in that
+     hour, median 1,380 minutes per bin against EURUSD's 1,438), so it reads 60
+     on a correct store on 645 of 645 weeks. What cannot be legitimate is that
+     level MOVING. Checked as the spread of the per-cell median across the
+     **(DST regime × year)** cross-product with a minimum-weeks gate. Per-year
+     pooled would be blind for the same arithmetic reason as pooling regimes —
+     each year is ~2/3 EDT — so the cross-product is the stratification, not
+     either axis. **No declared per-instrument constant**, therefore no knob.
+   - **BINS PER WEEK — ABORTS above the modal count.** A week of a 24h grid
+     between weekends holds exactly five bins; a sixth is a sliver by
+     construction.
+
+   A vacuous pass is REPORTED, never silently green: fewer than two eligible
+   cells (a short store, a fixture, an anchor zone with no DST) emits a
+   "NO POWER" warning. The per-week outlier warning measures each week against
+   **its own regime's median**, not against zero — against zero it fired on 645
+   of 645 gold weeks under the correct anchor AND under a wrong one, i.e. it was
+   saturated and carried no information; measured from the regime median it
+   flags 30 of 653.
+
+   Per-regime and per-year medians are stamped into every `.meta.json`, along
+   with `weekly_open_offset_minutes`: a provider that changes session partway
+   through its history moves a few cells, not the aggregate.
+
+## Verify a handoff spec before planning around it
+
+**A handoff spec's section citations, and its claims about what a function does,
+get checked against the actual file before any plan is built on them.** Quote
+behaviour from the code, the way split boundaries are quoted from
+`config/splits.yaml` and never from a doc.
+
+This is not hypothetical caution. In bucket 1, five specific claims were wrong:
+
+1. The definitions source was cited as the PCR brief's **§6**; §6 is fixture
+   conformance. The rules are in §3 and §4.
+2. "`verify_clock` may mislead for this store, give it a variant or an
+   exemption" — it runs on the **M1** frame at raw-import time over Sunday/Friday
+   *minute* boundaries and never looks at a daily bar at all. There was nothing
+   to exempt.
+3. "No Sunday bar" — open-labelling produces 649 Sunday-dated labels on EURUSD,
+   because Monday's session opens Sunday evening.
+4. The split-boundary example named a bar labelled `2021-12-31 22:00`; 31 Dec
+   2021 was a Friday and this grid has no Friday label. **No bar straddles the
+   train/validation boundary at all** — it falls inside a weekend closure.
+5. "Two missing Monday-session bars" — there are three, and all 14 absent bins
+   across every weekday slot are either a New Year's Day session or the declared
+   December-2024 exclusion week.
+
+The cost of checking is minutes; the cost of not checking is a session spent
+building the wrong thing, or worse, building a guard that does not guard. An
+author writing a spec from memory is doing exactly what this repo forbids
+everywhere else — asserting a number without reading it off the system.
+
+**The same applies to your own claims, and to the fixtures that verify them.**
+The `D1NY` anchor guard was documented as catching the fixed-21:00Z failure via
+its offset medians; a test then "showed" it did not, and the docs were rewritten
+around that. Both were wrong. The test had the geometry INVERTED — it built a
+fixed-offset FEED on a correct GRID, when the rejected alternative was a correct
+feed on a fixed-offset GRID — and a separate week-delimitation bug zeroed the
+close offset for a whole family of wrong anchors. Re-measured on the real store,
+that grid reads a close offset of **1380** and trips all four checks.
+
+Two lessons, and the second is the expensive one. A test can encode a bug as a
+guarantee — this one asserted `close_median == 0.0` and would have locked the
+delimitation bug in permanently had it been committed. And a synthetic fixture
+can be degenerate in a way that looks like a finding, so **when a synthetic
+result contradicts an expectation, re-run it against the real store before
+rewriting the expectation.** Both were caught in the same session only because
+the author's own arithmetic disagreed with the reported numbers and he asked for
+the real-data re-run rather than accepting them.
+
 ## Conventions
 
+- **`D1NY` labels run Sun–Thu, and that is not a bug.** Open-labelling is forced
+  — `Feed` computes a candle's close as `time + bar_duration(tf)` and nothing
+  else — so the bin covering MONDAY's session opens Sunday 17:00 New York
+  (22:00 UTC in winter, 21:00 in summer). The store therefore holds 649
+  Sunday-dated labels on EURUSD, and reading a label as a weekday is wrong by a
+  day. The `session_date` column is the trading day and is the ONLY thing to
+  name a bar by — the nine sub-20-hour bars are labelled Dec 24 but are
+  Christmas *Day* sessions. There is no Sunday sliver bar and no merge rule:
+  the weekly reopen lands on the bin edge in both seasons, and the merge rule an
+  earlier draft needed was an artifact of a wrong anchor, not a property of the
+  market. `session_date` is the one column outside `CANONICAL_COLUMNS`, and only
+  on this family.
 - Timestamps are tz-naive **broker (Exness server) time** everywhere; timeframes
   use canonical codes M1…H4, D1, W1 (`btlab/timeframes.py`; MT5 "Daily" → D1).
   The one exception is the macro store on disk, which is tz-aware UTC — see
@@ -481,7 +657,10 @@ written to disk; the engine never needs the dashboard.
   and the later runpy import is a no-op from `sys.modules`, so the route 404s.
   Cached readers therefore live in `dashboard/common.py`, not in page modules.
 - `docs/kill_criteria.md` and `docs/definitions.md` are user-authored; don't fill
-  them in unprompted.
+  them in unprompted. The six D1NY terms drafted there on 2026-08-19 were an
+  explicitly commissioned exception (bucket 1 task 3.5), and they END AT A REVIEW
+  GATE: do not implement a detector, do not write a comparison harness, and do
+  not resolve a `[BRIEF SILENT]` marker on the author's behalf.
 - v2 items deliberately not built: parameter optimization, live trading, and the
   three missing Multifactor Machine stages (alpha scoring, risk model, portfolio
   construction). The economic calendar / news filter is now BUILT (`btlab/macro/`)
