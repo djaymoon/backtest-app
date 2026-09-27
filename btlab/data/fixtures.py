@@ -271,6 +271,7 @@ def _load_meta(path: Path, set_name: str, identifier: str) -> dict:
             "is not a git object sha. This field is the evidence that the mark predates "
             "any result, so it must point at a COMMITTED version of docs/definitions.md."
         )
+    _check_definitions_sha(str(meta["definitions_sha"]), identifier)
 
     if set_name == WORKED_EXAMPLES and meta["burned_region"] is not True:
         raise FixtureError(
@@ -394,18 +395,95 @@ def _warn_if_source_store_moved(meta: dict, identifier: str) -> None:
         )
 
 
-def definitions_sha() -> str:
-    """Current git blob sha of docs/definitions.md, for stamping a new fixture.
+DEFINITIONS_PATH = "docs/definitions.md"
 
-    Returns "" when git cannot answer (no repo, or the file is uncommitted) —
-    the caller must then refuse to mark, because an uncommitted definitions file
-    is exactly the thing this field exists to rule out.
-    """
+
+def _git(args: list[str], root) -> str | None:
+    """stdout of a git command, or None when git cannot answer at all."""
     try:
         out = subprocess.run(
-            ["git", "rev-parse", "HEAD:docs/definitions.md"],
-            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10,
+            ["git", *args], cwd=root, capture_output=True, text=True, timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def definitions_sha(root=None) -> str:
+    """Git blob sha of docs/definitions.md, for stamping a new fixture.
+
+    Returns "" whenever the text a mark would be made against is not exactly a
+    committed version: no repo, the file untracked, or the working copy differing
+    from HEAD (modified OR staged). The caller must then refuse to mark.
+
+    The last case is the one that bit. This used to return `HEAD:<path>` alone,
+    and `docs/definitions.md` sat modified-but-uncommitted for five weeks, so it
+    returned the blob of the 77-line format-spec STUB while the six reviewed terms
+    lived only in the working tree. A fixture stamped then would have carried
+    evidence that it was marked against an empty document.
+    """
+    root = root or PROJECT_ROOT
+    status = _git(["status", "--porcelain", "--", DEFINITIONS_PATH], root)
+    if status is None or status.strip():
         return ""
-    return out.stdout.strip() if out.returncode == 0 else ""
+    out = _git(["rev-parse", f"HEAD:{DEFINITIONS_PATH}"], root)
+    return out.strip() if out else ""
+
+
+def definitions_history(root=None) -> list[str] | None:
+    """Every blob docs/definitions.md has held in HEAD's history, newest first.
+
+    None when git cannot answer. Read from `git log --raw`, whose new-side blob
+    column is the file's content after each commit that touched it.
+    """
+    out = _git(
+        ["log", "--format=", "--raw", "--no-abbrev", "HEAD", "--", DEFINITIONS_PATH],
+        root or PROJECT_ROOT,
+    )
+    if out is None:
+        return None
+    blobs = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0].startswith(":") and set(parts[3]) != {"0"}:
+            blobs.append(parts[3])
+    return blobs
+
+
+def _check_definitions_sha(sha: str, identifier: str) -> None:
+    """The recorded sha must be a version of docs/definitions.md that was COMMITTED.
+
+    A regex only proves the field is shaped like a sha. Resolving it against the
+    file's own history proves it names text that existed in the repository, which
+    is what makes "marked against this text" checkable. What a blob cannot prove
+    is WHEN the mark was made; that rests on commit order (definitions commit, then
+    fixture commit, then detector code), pushed to a remote.
+
+    Raises when git answers and the sha is not in that history. Warns when git
+    cannot answer (the check did not happen, and that must not look like a
+    pass), and when the sha is an OLDER version: the fixture is still valid, but
+    its marks predate a change to the rules they were marked against.
+    """
+    history = definitions_history()
+    if history is None:
+        warnings.warn(
+            f"fixture {identifier!r}: git is unavailable, so definitions_sha {sha[:12]}… "
+            "could not be verified against the history of docs/definitions.md.",
+            stacklevel=4,
+        )
+        return
+    matches = [i for i, blob in enumerate(history) if blob.startswith(sha)]
+    if not matches:
+        raise FixtureError(
+            f"fixture {identifier!r}: definitions_sha {sha!r} is not any version of "
+            f"{DEFINITIONS_PATH} committed in HEAD's history. The mark cannot be tied "
+            "to the text it claims to have been made against."
+        )
+    if matches[0] != 0:
+        warnings.warn(
+            f"fixture {identifier!r} was marked against an older version of "
+            f"{DEFINITIONS_PATH} ({sha[:12]}…; current {history[0][:12]}…). The rules "
+            "have changed since, and every such change should be logged in "
+            "docs/interpretation_log.md with the date that prompted it.",
+            stacklevel=4,
+        )

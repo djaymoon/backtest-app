@@ -11,15 +11,27 @@ import json
 import pandas as pd
 import pytest
 
+import subprocess
+import warnings
+
+import btlab.data.fixtures as fixtures_mod
 from btlab.data.fixtures import (
     BiasDayMark,
     FixtureError,
+    definitions_history,
     definitions_sha,
     list_fixtures,
     load_fixture,
 )
 
-SHA = "3d6bffba69039b7f9792f0d9523895d957e22298"
+# The newest committed version of docs/definitions.md, read from git rather than
+# pinned, so ordinary fixture tests do not start warning "marked against an
+# older version" every time the definitions are legitimately amended.
+_HISTORY = definitions_history()
+SHA = _HISTORY[0]
+# The 77-line format-spec stub from the initial commit: a REAL historical
+# version, and exactly what the old definitions_sha() stamped for five weeks.
+STUB_SHA = _HISTORY[-1]
 
 
 def _bars(n=12, start="2019-03-04"):
@@ -123,9 +135,6 @@ class TestRoundTrip:
         with pytest.raises(FixtureError, match="<set>/<name>"):
             load_fixture("a")
 
-    def test_definitions_sha_reads_the_committed_file(self):
-        sha = definitions_sha()
-        assert sha == "" or len(sha) == 40
 
 
 class TestItCanActuallyFail:
@@ -290,4 +299,91 @@ class TestSourceDrift:
 
         with _w.catch_warnings():
             _w.simplefilter("error")
+            load_fixture("blind/wk-2019-03")
+
+
+def _git(root, *args):
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A throwaway repository with one committed docs/definitions.md."""
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "t@example.com")
+    _git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "definitions.md").write_text("# stub\n")
+    _git(tmp_path, "add", "docs/definitions.md")
+    _git(tmp_path, "commit", "-q", "-m", "stub")
+    return tmp_path
+
+
+class TestDefinitionsShaRefusesUncommittedText:
+    """The stamp must name the text the mark is actually made against.
+
+    The old version returned HEAD's blob unconditionally, so a committed-but-
+    modified file stamped the OLD text. The old test only checked the shape of
+    the answer (`"" or 40 chars`) and passed against exactly that bug; these
+    check its value.
+    """
+
+    def test_a_clean_committed_file_gives_its_blob(self, repo):
+        blob = subprocess.run(["git", "hash-object", "docs/definitions.md"], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout.strip()
+        assert definitions_sha(root=repo) == blob
+
+    def test_a_modified_file_is_refused_not_stamped_with_the_old_blob(self, repo):
+        (repo / "docs" / "definitions.md").write_text("# six terms\n")
+        assert definitions_sha(root=repo) == ""
+
+    def test_a_staged_but_uncommitted_change_is_refused(self, repo):
+        (repo / "docs" / "definitions.md").write_text("# six terms\n")
+        _git(repo, "add", "docs/definitions.md")
+        assert definitions_sha(root=repo) == ""
+
+    def test_an_untracked_file_is_refused(self, tmp_path):
+        _git(tmp_path, "init", "-q")
+        (tmp_path / "docs").mkdir()
+        (tmp_path / "docs" / "definitions.md").write_text("# never committed\n")
+        assert definitions_sha(root=tmp_path) == ""
+
+    def test_no_repository_is_refused(self, tmp_path):
+        assert definitions_sha(root=tmp_path) == ""
+
+    def test_history_lists_every_committed_version_newest_first(self, repo):
+        first = definitions_history(root=repo)
+        (repo / "docs" / "definitions.md").write_text("# six terms\n")
+        _git(repo, "commit", "-q", "-am", "terms")
+        assert definitions_history(root=repo)[1:] == first
+        assert len(definitions_history(root=repo)) == 2
+
+
+class TestDefinitionsShaIsResolvedAgainstHistory:
+    """A well-formed sha is not evidence unless it names a committed version."""
+
+    def test_a_sha_that_was_never_a_version_of_the_file_is_refused(self, sandbox):
+        write_fixture(sandbox, meta=_meta(definitions_sha="a" * 40))
+        with pytest.raises(FixtureError, match="not any version of docs/definitions.md"):
+            load_fixture("blind/wk-2019-03")
+
+    def test_the_current_version_loads_silently(self, sandbox):
+        write_fixture(sandbox)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            load_fixture("blind/wk-2019-03")
+
+    def test_an_older_version_loads_but_says_so(self, sandbox):
+        write_fixture(sandbox, meta=_meta(definitions_sha=STUB_SHA))
+        with pytest.warns(UserWarning, match="older version"):
+            load_fixture("blind/wk-2019-03")
+
+    def test_an_abbreviated_sha_resolves(self, sandbox):
+        write_fixture(sandbox, meta=_meta(definitions_sha=SHA[:12]))
+        load_fixture("blind/wk-2019-03")
+
+    def test_git_unavailable_warns_rather_than_passing_silently(self, sandbox, monkeypatch):
+        monkeypatch.setattr(fixtures_mod, "definitions_history", lambda root=None: None)
+        write_fixture(sandbox)
+        with pytest.warns(UserWarning, match="could not be verified"):
             load_fixture("blind/wk-2019-03")
