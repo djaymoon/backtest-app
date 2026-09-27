@@ -4,7 +4,7 @@
     python -m btlab.macro.verify --tsv data/macro/raw/mt5_calendar_export.tsv
 
 Run this after every import, and ALWAYS after changing broker_timezone. It
-answers seven questions:
+answers eight questions:
 
   1. Are the timestamps right?      known-release anchor test
   2. How deep is the history?       per-year coverage
@@ -13,6 +13,7 @@ answers seven questions:
   5. Is each series continuous?     previous[N] vs actual[N-1] chain integrity
   6. Is the COT parse still valid?  reported vs derived nonreportable leg
   7. Is the COT schedule right?     report/release weekdays, derived releases
+  8. Is the COT release TRUE?       store vs the MT5 calendar's CFTC print times
 
 Check 1 is the one that matters. Everything downstream — every macro-aware
 backtest — is built on the assumption that a release instant is recorded
@@ -378,6 +379,83 @@ def check_cot_schedule(df: pd.DataFrame) -> int:
     return bad_report + bad_release + unknown
 
 
+# All COT contracts print in one report at one instant, so the MT5 calendar's
+# CFTC rows (one per currency/commodity, every week) give an INDEPENDENT record
+# of when each report actually became public.
+CFTC_CALENDAR_PREFIX = "CFTC "
+RELEASE_TOLERANCE = pd.Timedelta(hours=1)
+
+
+def check_cot_release_vs_calendar(df: pd.DataFrame) -> int:
+    """Each COT release must not precede the MT5 calendar's own record of it.
+
+    Check 7 can only test that the derivation RULE was applied; it cannot test
+    whether the rule is true. It was not: federal-holiday weeks publish on the
+    MONDAY after (CFTC release schedule: "Federal holidays may delay release by
+    one or two days"), and the Feb 2023 ION ransomware incident postponed reports
+    by up to three weeks (CFTC press release 8662-23). Check 7 passed every one
+    of those rows while each was public days early in the store.
+
+    This check needs no knowledge of holidays or outages. It compares against a
+    second source that recorded the real print time, and it would have caught
+    the 2018-19 and 2025 shutdowns too (where the store's declared overrides now
+    agree with the calendar exactly, which is what makes the calendar credible).
+
+    Asymmetric on purpose. A store release EARLIER than the reference is
+    look-ahead and fails. A LATER one withholds data a strategy could have had,
+    which is a cost but not a leak: reported, not failed. So is a report period
+    the calendar has no row for. Returns the number of report dates released early.
+    """
+    _h("8. COT RELEASE vs MT5 CALENDAR  (independent record of the print time)")
+
+    cot = df[df.kind == "cot"]
+    ref = df[(df.kind == "calendar") & df.key.str.startswith(CFTC_CALENDAR_PREFIX, na=False)]
+    if cot.empty:
+        print("  no COT rows in the store")
+        return 0
+    if ref.empty:
+        print("  !! no CFTC rows in the calendar: nothing to compare against, so this")
+        print("     check did NOT run. Treat the COT release instants as unverified.")
+        return 0
+
+    # One release per report period in the store; one reference per period.
+    stored = cot.groupby("event_ts_utc").release_ts_utc.agg(lambda s: s.mode().iloc[0])
+    reference = ref.groupby("event_ts_utc").release_ts_utc.agg(lambda s: s.mode().iloc[-1])
+    joined = pd.DataFrame({"stored": stored}).join(reference.rename("reference"), how="left")
+    gap = joined.stored - joined.reference
+
+    early = joined[gap < -RELEASE_TOLERANCE]
+    late = joined[gap > RELEASE_TOLERANCE]
+    unmatched = joined[joined.reference.isna()]
+    agree = len(joined) - len(early) - len(late) - len(unmatched)
+
+    print(f"  COT report periods        : {len(joined):,}")
+    print(f"  agree with calendar (1h)  : {agree:,}")
+    print(f"  released EARLY in store   : {len(early):,}   <-- look-ahead")
+    print(f"  released LATE in store    : {len(late):,}")
+    print(f"  no calendar row to check  : {len(unmatched):,}")
+
+    def _show(frame, label):
+        for period, row in frame.iterrows():
+            ny = lambda t: t.tz_convert("America/New_York").strftime("%a %Y-%m-%d %H:%M")
+            days = (row.stored - row.reference) / pd.Timedelta(days=1)
+            print(f"    report {period:%Y-%m-%d}  store {ny(row.stored)} ET  "
+                  f"calendar {ny(row.reference)} ET  ({days:+.1f} d)  {label}")
+
+    if len(early):
+        print(f"\n  !! {len(early)} report(s) public in the store before they printed. Every")
+        print("     scope in the report inherits it. Declare the real instants in")
+        print("     config/macro.yaml: cot_release_overrides, then re-import with --replace.")
+        _show(early, "EARLY")
+    if len(late):
+        print()
+        _show(late, "late")
+    if len(unmatched):
+        print("\n  periods with no calendar reference: "
+              + ", ".join(f"{p:%Y-%m-%d}" for p in unmatched.index))
+    return len(early)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Verify the canonical macro store")
     ap.add_argument("--store", default=str(MACRO_STORE))
@@ -402,6 +480,7 @@ def main(argv=None) -> int:
     check_chain(df)
     cot_problems = check_cot_parse(df)
     cot_problems += check_cot_schedule(df)
+    cot_problems += check_cot_release_vs_calendar(df)
     print()
     # The anchor and the COT checks are the ones that make the store
     # untrustworthy rather than merely incomplete, so they set the exit code.
